@@ -4,12 +4,13 @@ import json
 import os
 import subprocess
 import unittest
+from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 from unittest.mock import patch
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote_to_bytes, urlsplit
 
 import yaml
 from markdown_it import MarkdownIt
@@ -37,23 +38,58 @@ def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
 
 
+def links_are_listed(path: Path, root: Path, listed: set[Path]) -> bool:
+    """Check each symlink after strict resolution has ruled out broken links and loops."""
+    pending = deque(path.relative_to(root).parts)
+    current = root
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            if current == root:
+                return False
+            current = current.parent
+            continue
+
+        child = current / part
+        if not child.is_symlink():
+            current = child
+            continue
+        if child not in listed:
+            return False
+        target = child.readlink()
+        if target.is_absolute():
+            if not target.is_relative_to(root):
+                return False
+            current = root
+            target = target.relative_to(root)
+        # Expand the link before processing the rest of the path, including "..".
+        pending.extendleft(reversed(target.parts))
+    return True
+
+
 def repository_paths(root: Path) -> set[Path]:
     """Collect existing files Git can publish and the directories they populate."""
     files = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root,
     )
-    listed = {
-        root / name
-        for name in os.fsdecode(files).split("\0")
-        if name and ".git" not in Path(name).parts
-    }
+    listed: set[Path] = set()
+    for raw_name in files.split(b"\0"):
+        try:
+            name = os.fsdecode(raw_name)
+        except UnicodeDecodeError:
+            # One unrepresentable index entry must not hide the remaining files.
+            continue
+        if name and ".git" not in Path(name).parts:
+            listed.add(root / name)
     paths: set[Path] = set()
     for path in listed:
         try:
             # Non-strict resolution can collapse a missing directory followed by "..".
             source = path.resolve(strict=True)
             if source not in listed or not source.is_file():
+                continue
+            if source != path and not links_are_listed(path, root, listed):
                 continue
         except OSError:
             # Git may list deleted files, broken links, or unusable filenames.
@@ -81,7 +117,12 @@ def local_targets(document: Path, paths: set[Path]) -> Iterator[Path]:
                 str(child.attrGet("href" if child.type == "link_open" else "src"))
             )
             if not url.scheme and not url.netloc and url.path:
-                path = unquote(url.path)
+                try:
+                    path = os.fsdecode(unquote_to_bytes(url.path))
+                except UnicodeDecodeError as exc:
+                    raise AssertionError(
+                        f"Cannot decode local link {url.path!r} in {document}"
+                    ) from exc
                 base = ROOT if path.startswith("/") else document.parent
                 # Keep the linked name so ignored symlinks cannot pass as tracked files.
                 yield Path(os.path.normpath(base / path.lstrip("/")))
@@ -218,12 +259,35 @@ class DocumentationTests(unittest.TestCase):
             for name in (".", "docs", "docs/guide", "docs/guide/page.md"):
                 self.assertIn(root / name, paths)
 
-    @unittest.skipUnless(os.name == "posix", "Requires POSIX filename semantics")
     def test_non_utf8_git_entry_does_not_abort_inventory(self) -> None:
-        # Git can list a tracked name even if the filesystem cannot represent it.
-        files = "日本語.txt".encode("cp932") + b"\0README.md\0"
-        with patch.object(subprocess, "check_output", return_value=files):
-            self.assertIn(ROOT / "README.md", repository_paths(ROOT))
+        files = b"README.md\0" + "日本語.txt".encode("cp932") + b"\0LICENSE\0"
+
+        def windows_decode(value: bytes | str) -> str:
+            if isinstance(value, bytes):
+                return value.decode("utf-8", errors="surrogatepass")
+            return value
+
+        with (
+            patch.object(subprocess, "check_output", return_value=files),
+            patch.object(os, "fsdecode", windows_decode),
+        ):
+            paths = repository_paths(ROOT)
+        self.assertIn(ROOT / "README.md", paths)
+        self.assertIn(ROOT / "LICENSE", paths)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX filename semantics")
+    def test_percent_encoded_links_preserve_filename_bytes(self) -> None:
+        with TemporaryDirectory() as tmp:
+            page = Path(tmp).resolve() / "links.md"
+            page.write_text(
+                "[one](%93%FA%96%7B.txt) ![two](%94%FA%96%7B.txt)",
+                encoding="utf-8",
+            )
+            targets = list(local_targets(page, {page}))
+            self.assertEqual(
+                [os.fsencode(target.name) for target in targets],
+                [b"\x93\xfa\x96\x7b.txt", b"\x94\xfa\x96\x7b.txt"],
+            )
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX symlink resolution")
     def test_symlink_with_missing_intermediate_directory_is_excluded(self) -> None:
@@ -244,7 +308,7 @@ class DocumentationTests(unittest.TestCase):
             root = Path(tmp).resolve() / "repo"
             root.mkdir()
             subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
-            (root / ".gitignore").write_text(".local/\n", encoding="utf-8")
+            (root / ".gitignore").write_text(".local/\nhidden-dir\n", encoding="utf-8")
             (root / ".local").mkdir()
             external = root.parent / "external.md"
             (root / ".local/notes.md").touch()
@@ -254,6 +318,11 @@ class DocumentationTests(unittest.TestCase):
                 (root / "notes.md").symlink_to(".local/notes.md")
                 (root / "outside.md").symlink_to(external)
                 (root / "alias.md").symlink_to("guide.md")
+                (root / "chain.md").symlink_to("alias.md")
+                (root / ".local/hidden").symlink_to("../guide.md")
+                (root / "via-ignored.md").symlink_to(".local/hidden")
+                (root / "hidden-dir").symlink_to(".", target_is_directory=True)
+                (root / "via-dir.md").symlink_to("hidden-dir/guide.md")
             except OSError as exc:
                 if getattr(exc, "winerror", None) == 1314:
                     self.skipTest("Creating symlinks requires Windows privileges")
@@ -261,14 +330,15 @@ class DocumentationTests(unittest.TestCase):
 
             paths = repository_paths(root)
             with patch.object(Path, "read_text") as read:
-                for name in ("notes.md", "outside.md"):
+                for name in ("notes.md", "outside.md", "via-ignored.md", "via-dir.md"):
                     self.assertNotIn(root / name, paths)
                     with self.assertRaises(ValueError):
                         list(local_targets(root / name, paths))
                 read.assert_not_called()
-            self.assertEqual(
-                list(local_targets(root / "alias.md", paths)), [root / "next.md"]
-            )
+            for name in ("alias.md", "chain.md"):
+                self.assertEqual(
+                    list(local_targets(root / name, paths)), [root / "next.md"]
+                )
 
     def test_local_links_resolve_inside_repository(self) -> None:
         pages = {
@@ -278,9 +348,10 @@ class DocumentationTests(unittest.TestCase):
         }
         self.assertTrue(pages.issuperset((*READMES, SKILL / "SKILL.md")))
         for page in pages:
-            for target in local_targets(page, self.paths):
-                with self.subTest(document=page.relative_to(ROOT), target=target):
-                    self.assertIn(target, self.paths)
+            with self.subTest(document=page.relative_to(ROOT)):
+                for target in local_targets(page, self.paths):
+                    with self.subTest(target=target):
+                        self.assertIn(target, self.paths)
 
     def test_ci_commands_are_documented(self) -> None:
         workflow = yaml.safe_load(

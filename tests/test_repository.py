@@ -8,7 +8,7 @@ import subprocess
 import unittest
 from collections import deque
 from collections.abc import Iterator
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
@@ -17,6 +17,7 @@ from urllib.parse import unquote_to_bytes, urlsplit
 
 import yaml
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from mdit_py_plugins.footnote import footnote_plugin
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +73,18 @@ def init_fixture_repository(root: Path) -> None:
     )
 
 
+def link_comparison_path(path: PurePath) -> PurePath:
+    """Match Windows drive and UNC prefixes without collapsing symlinks or '..'."""
+    if isinstance(path, PureWindowsPath) and path.drive.startswith("\\\\?\\"):
+        name = str(path).removeprefix("\\\\?\\")
+        drive, _, rest = name.partition("\\")
+        if drive.upper() == "UNC":
+            return PureWindowsPath("\\\\" + rest)
+        if re.fullmatch("[A-Za-z]:", drive):
+            return PureWindowsPath(name)
+    return path
+
+
 def links_are_listed(
     path: Path, root: Path, listed: set[Path], directories: set[Path]
 ) -> bool:
@@ -95,12 +108,13 @@ def links_are_listed(
             continue
         if child not in listed:
             return False
-        target = child.readlink()
+        target = link_comparison_path(child.readlink())
         if target.is_absolute():
-            if not target.is_relative_to(root):
+            base = link_comparison_path(root)
+            if not target.is_relative_to(base):
                 return False
             current = root
-            target = target.relative_to(root)
+            target = target.relative_to(base)
         # Expand the link before processing the rest of the path, including "..".
         pending.extendleft(reversed(target.parts))
     return True
@@ -169,6 +183,11 @@ def read_markdown(document: Path, paths: set[Path]) -> str:
     return source.read_text(encoding="utf-8")
 
 
+def parse_markdown(document: Path, paths: set[Path]) -> list[Token]:
+    text = read_markdown(document, paths).removeprefix("\ufeff")
+    return MARKDOWN.parse(text)
+
+
 def local_link_target(document: Path, path: str, paths: set[Path]) -> Path:
     """Follow directory links in order, retaining the final name for inventory checks."""
     path = path.replace(os.sep, "/")
@@ -220,7 +239,7 @@ def local_link_target(document: Path, path: str, paths: set[Path]) -> Path:
 
 
 def local_targets(document: Path, paths: set[Path]) -> Iterator[Path]:
-    for token in MARKDOWN.parse(read_markdown(document, paths)):
+    for token in parse_markdown(document, paths):
         for child in token.children or []:
             if child.type not in {"link_open", "image"}:
                 continue
@@ -327,7 +346,7 @@ class DocumentationTests(unittest.TestCase):
     def test_documented_installation_and_invocations(self) -> None:
         for readme in READMES:
             with self.subTest(readme=readme.name):
-                tokens = MARKDOWN.parse(read_markdown(readme, self.paths))
+                tokens = parse_markdown(readme, self.paths)
                 commands = {
                     line
                     for token in tokens
@@ -354,6 +373,13 @@ class DocumentationTests(unittest.TestCase):
             targets = set(local_targets(readme, self.paths))
             self.assertIn(other, targets)
             self.assertIn(SKILL / "SKILL.md", targets)
+
+    def test_first_line_reference_after_utf8_bom(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            page = root / "links.md"
+            page.write_text("[guide]: missing.md\n\n[guide]\n", encoding="utf-8-sig")
+            self.assertEqual(list(local_targets(page, {page})), [root / "missing.md"])
 
     def test_local_targets_in_japanese_footnotes(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -569,6 +595,18 @@ class DocumentationTests(unittest.TestCase):
             (root / "docs/page.md").touch()
             self.assertIn(alias, repository_paths(root))
 
+    def test_windows_link_prefixes_preserve_intermediate_directories(self) -> None:
+        for extended, ordinary in (
+            (r"\\?\C:\repo", r"C:\repo"),
+            (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+        ):
+            with self.subTest(extended=extended):
+                target = PureWindowsPath(extended) / "ignored/../guide.md"
+                self.assertEqual(
+                    link_comparison_path(target),
+                    PureWindowsPath(ordinary) / "ignored/../guide.md",
+                )
+
     def test_relative_links_under_a_symlinked_document_parent(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -624,6 +662,7 @@ class DocumentationTests(unittest.TestCase):
                 # Use native separators in relative symlink targets on Windows.
                 (root / "notes.md").symlink_to(Path(".local") / "notes.md")
                 (root / "outside.md").symlink_to(external)
+                (root / "absolute.md").symlink_to(root / "guide.md")
                 (root / "alias.md").symlink_to("guide.md")
                 (root / "chain.md").symlink_to("alias.md")
                 (root / ".local/hidden").symlink_to(Path("..") / "guide.md")
@@ -657,7 +696,7 @@ class DocumentationTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         list(local_targets(root / name, paths))
                 read.assert_not_called()
-            for name in ("alias.md", "chain.md"):
+            for name in ("absolute.md", "alias.md", "chain.md"):
                 self.assertEqual(
                     list(local_targets(root / name, paths)), [root / "next.md"]
                 )

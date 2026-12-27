@@ -3,6 +3,7 @@
 import errno
 import json
 import os
+import re
 import subprocess
 import unittest
 from collections import deque
@@ -38,6 +39,18 @@ def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+
+
+def init_fixture_repository(root: Path) -> None:
+    """Keep global ignore patterns out of the untracked test fixtures."""
+    subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+    excludes = root / ".git" / "empty-excludes"
+    excludes.touch()
+    subprocess.run(
+        ["git", "config", "--local", "core.excludesFile", excludes.as_posix()],
+        cwd=root,
+        check=True,
+    )
 
 
 def links_are_listed(
@@ -188,9 +201,13 @@ def local_targets(document: Path, paths: set[Path]) -> Iterator[Path]:
         for child in token.children or []:
             if child.type not in {"link_open", "image"}:
                 continue
-            url = urlsplit(
-                str(child.attrGet("href" if child.type == "link_open" else "src"))
+            destination = str(
+                child.attrGet("href" if child.type == "link_open" else "src")
             )
+            # urlsplit validates bracketed hosts, including remote placeholders.
+            if re.match(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^/]", destination):
+                continue
+            url = urlsplit(destination)
             if not url.scheme and not url.netloc and url.path:
                 try:
                     path = os.fsdecode(unquote_to_bytes(url.path))
@@ -315,10 +332,42 @@ class DocumentationTests(unittest.TestCase):
             self.assertIn(other, targets)
             self.assertIn(SKILL / "SKILL.md", targets)
 
+    def test_remote_placeholders_do_not_interrupt_local_link_checks(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            page = root / "links.md"
+            remote = "[admin](https://[host:port]/admin) ![icon](//[host:port]/icon)"
+            page.write_text(f"{remote} [local](guide.md)", encoding="utf-8")
+            self.assertEqual(list(local_targets(page, {page})), [root / "guide.md"])
+            page.write_text(f"{remote} [bad](missing/../guide.md)", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "missing"):
+                list(local_targets(page, {page}))
+
+    def test_fixture_ignores_global_excludes_but_honors_gitignore(self) -> None:
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "repo"
+            root.mkdir()
+            (base / "ignore").write_text("docs/\n", encoding="utf-8")
+            config = base / "gitconfig"
+            config.write_text(
+                f'[core]\n    excludesFile = "{(base / "ignore").as_posix()}"\n',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)):
+                init_fixture_repository(root)
+                (root / ".gitignore").write_text("docs/local.md\n", encoding="utf-8")
+                (root / "docs").mkdir()
+                (root / "docs/guide.md").touch()
+                (root / "docs/local.md").touch()
+                paths = repository_paths(root)
+            self.assertIn(root / "docs/guide.md", paths)
+            self.assertNotIn(root / "docs/local.md", paths)
+
     def test_repository_paths_exclude_local_files_and_empty_directories(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            init_fixture_repository(root)
             (root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
             (root / ".venv").mkdir()
             (root / ".venv/pyvenv.cfg").touch()
@@ -386,7 +435,7 @@ class DocumentationTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "repo"
             root.mkdir()
-            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            init_fixture_repository(root)
             (root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
             (root / ".venv").mkdir()
             (root / "docs").mkdir()
@@ -412,7 +461,7 @@ class DocumentationTests(unittest.TestCase):
     def test_inventory_respects_os_symlink_limit(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            init_fixture_repository(root)
             previous = root / "guide.md"
             previous.touch()
             (root / "here").symlink_to(".", target_is_directory=True)
@@ -437,7 +486,7 @@ class DocumentationTests(unittest.TestCase):
     def test_symlink_requires_a_populated_intermediate_directory(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            init_fixture_repository(root)
             guide = root / "guide.md"
             guide.touch()
             alias = root / "alias.md"
@@ -457,7 +506,7 @@ class DocumentationTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve() / "repo"
             root.mkdir()
-            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            init_fixture_repository(root)
             (root / ".gitignore").write_text(".local/\nhidden-dir\n", encoding="utf-8")
             (root / ".local").mkdir()
             (root / "docs/pages").mkdir(parents=True)
@@ -474,15 +523,18 @@ class DocumentationTests(unittest.TestCase):
             external.touch()
             (root / "guide.md").write_text("[link](next.md)", encoding="utf-8")
             try:
-                (root / "notes.md").symlink_to(".local/notes.md")
+                # Use native separators in relative symlink targets on Windows.
+                (root / "notes.md").symlink_to(Path(".local") / "notes.md")
                 (root / "outside.md").symlink_to(external)
                 (root / "alias.md").symlink_to("guide.md")
                 (root / "chain.md").symlink_to("alias.md")
-                (root / ".local/hidden").symlink_to("../guide.md")
-                (root / "via-ignored.md").symlink_to(".local/hidden")
+                (root / ".local/hidden").symlink_to(Path("..") / "guide.md")
+                (root / "via-ignored.md").symlink_to(Path(".local") / "hidden")
                 (root / "hidden-dir").symlink_to(".", target_is_directory=True)
-                (root / "via-dir.md").symlink_to("hidden-dir/guide.md")
-                (root / "manual").symlink_to("docs/pages", target_is_directory=True)
+                (root / "via-dir.md").symlink_to(Path("hidden-dir") / "guide.md")
+                (root / "manual").symlink_to(
+                    Path("docs") / "pages", target_is_directory=True
+                )
                 (root / "excluded/only.md").symlink_to(external)
                 (root / "unpopulated").symlink_to("excluded", target_is_directory=True)
             except OSError as exc:
@@ -490,6 +542,9 @@ class DocumentationTests(unittest.TestCase):
                     self.skipTest("Creating symlinks requires Windows privileges")
                 raise
 
+            self.assertTrue(
+                (root / "manual/guide.md").samefile(root / "docs/pages/guide.md")
+            )
             paths = repository_paths(root)
             self.assertIn(root / "manual", paths)
             self.assertEqual(

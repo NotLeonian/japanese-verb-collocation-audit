@@ -1,0 +1,7 @@
+markdown-it-py==4.4.0
+mdurl==0.1.2
+mypy==2.5.0
+pyright==1.1.414
+PyYAML==6.0.5
+ruff==0.17.8
+types-PyYAML==6.0.12.20261226

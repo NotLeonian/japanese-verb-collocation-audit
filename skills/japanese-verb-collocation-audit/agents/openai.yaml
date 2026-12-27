@@ -1,0 +1,6 @@
+interface:
+  display_name: "Japanese Verb Collocation Audit"
+  short_description: "Audit verb collocations in Japanese technical documentation."
+
+policy:
+  allow_implicit_invocation: false

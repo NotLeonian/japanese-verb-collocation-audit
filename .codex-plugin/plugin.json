@@ -1,0 +1,31 @@
+{
+	"name": "japanese-verb-collocation-audit",
+	"version": "0.1.0",
+	"description": "Review how verbs combine with subjects, objects, and other complements in Japanese technical documentation.",
+	"author": {
+		"name": "Not_Leonian",
+		"url": "https://github.com/NotLeonian"
+	},
+	"homepage": "https://github.com/NotLeonian/japanese-verb-collocation-audit#readme",
+	"repository": "https://github.com/NotLeonian/japanese-verb-collocation-audit",
+	"license": "Apache-2.0",
+	"keywords": [
+		"codex",
+		"japanese",
+		"skill",
+		"technical-writing",
+		"collocation"
+	],
+	"skills": "./skills/",
+	"interface": {
+		"displayName": "Japanese Verb Collocation Audit",
+		"shortDescription": "Audit verb collocations in Japanese technical documentation.",
+		"longDescription": "Checks whether a Japanese verb fits the participants and the intended operation. Preserves established usage and reports ambiguous wording when the context does not support a correction.",
+		"developerName": "Not_Leonian",
+		"category": "Productivity",
+		"capabilities": [],
+		"defaultPrompt": [
+			"Use $japanese-verb-collocation-audit:japanese-verb-collocation-audit to review the following Japanese text without editing it."
+		]
+	}
+}

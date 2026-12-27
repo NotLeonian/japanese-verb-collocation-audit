@@ -1,5 +1,6 @@
 """Check the Codex package and documentation without invoking an agent."""
 
+import errno
 import json
 import os
 import subprocess
@@ -7,6 +8,7 @@ import unittest
 from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 from unittest.mock import patch
@@ -90,11 +92,13 @@ def repository_paths(root: Path) -> set[Path]:
             continue
         path = root / name
         try:
+            # resolve() can expand more links than the OS can follow in one lookup.
+            mode = path.stat().st_mode
             # Non-strict resolution can collapse a missing directory followed by "..".
             source = path.resolve(strict=True)
             if source != path:
                 links[path] = source
-            elif path.is_file():
+            elif S_ISREG(mode):
                 files.add(path)
         except OSError:
             # Git may list deleted files, broken links, or unusable filenames.
@@ -132,6 +136,53 @@ def read_markdown(document: Path, paths: set[Path]) -> str:
     return source.read_text(encoding="utf-8")
 
 
+def local_link_target(document: Path, path: str, paths: set[Path]) -> Path:
+    """Follow directory links in order, retaining the final name for inventory checks."""
+    path = path.replace(os.sep, "/")
+    base = ROOT if path.startswith("/") else document.parent
+    current = base
+    parts = path.split("/")
+    for index, part in enumerate(parts):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if current.parent not in paths:
+                raise AssertionError(
+                    f"Local link {path!r} in {document} leaves the repository"
+                )
+            current = current.parent
+            continue
+
+        current /= part
+        if index == len(parts) - 1:
+            break
+        # A following slash requires a directory in the inventory, even before "..".
+        if current not in paths or not current.is_dir():
+            raise AssertionError(
+                f"Local link {path!r} in {document} requires a directory at {current}"
+            )
+        if current.is_symlink():
+            current = current.resolve(strict=True)
+            if current not in paths:
+                raise AssertionError(f"Directory outside the Git inventory: {current}")
+
+    # Individually valid directory links can exceed the OS limit in combination.
+    # Windows normalizes ".." before lookup, unlike the ordered walk above.
+    original = base / path.lstrip("/")
+    if (
+        original != current
+        and current in paths
+        and (os.name != "nt" or ".." not in parts)
+    ):
+        try:
+            original.stat()
+        except OSError as exc:
+            raise AssertionError(
+                f"Cannot traverse local link {path!r} in {document}: {exc.strerror}"
+            ) from exc
+    return current
+
+
 def local_targets(document: Path, paths: set[Path]) -> Iterator[Path]:
     for token in MARKDOWN.parse(read_markdown(document, paths)):
         for child in token.children or []:
@@ -147,14 +198,7 @@ def local_targets(document: Path, paths: set[Path]) -> Iterator[Path]:
                     raise AssertionError(
                         f"Cannot decode local link {url.path!r} in {document}"
                     ) from exc
-                base = ROOT if path.startswith("/") else document.parent
-                # Keep the linked name so ignored symlinks cannot pass as tracked files.
-                target = Path(os.path.normpath(base / path.lstrip("/")))
-                if path.endswith("/") and (target not in paths or not target.is_dir()):
-                    raise AssertionError(
-                        f"Local link {url.path!r} in {document} requires a directory"
-                    )
-                yield target
+                yield local_link_target(document, path, paths)
 
 
 class PluginTests(unittest.TestCase):
@@ -338,6 +382,57 @@ class DocumentationTests(unittest.TestCase):
             page.write_text("[docs](docs/?view=tree#top)", encoding="utf-8")
             self.assertEqual(list(local_targets(page, paths)), [root / "docs"])
 
+    def test_markdown_links_check_directories_before_parent_traversal(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            (root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+            (root / ".venv").mkdir()
+            (root / "docs").mkdir()
+            (root / "docs/guide.md").touch()
+            page = root / "README.md"
+            page.touch()
+            paths = repository_paths(root)
+            for link in (
+                "missing/../README.md",
+                ".venv/%2E%2E/README.md",
+                "README.md/../README.md",
+                "../repo/README.md",
+            ):
+                with self.subTest(link=link):
+                    page.write_text(f"[guide]({link})", encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        list(local_targets(page, paths))
+
+            page.write_text("[guide](docs/../README.md)", encoding="utf-8")
+            self.assertEqual(list(local_targets(page, paths)), [page])
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlink resolution")
+    def test_inventory_respects_os_symlink_limit(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            previous = root / "guide.md"
+            previous.touch()
+            (root / "here").symlink_to(".", target_is_directory=True)
+            for index in range(64):
+                link = root / f"alias-{index}.md"
+                link.symlink_to(previous.name)
+                try:
+                    link.stat()
+                except OSError as exc:
+                    self.assertEqual(exc.errno, errno.ELOOP)
+                    paths = repository_paths(root)
+                    self.assertIn(previous, paths)
+                    self.assertNotIn(link, paths)
+                    repeated = "here/" * (index + 1) + "guide.md"
+                    with self.assertRaisesRegex(AssertionError, "Cannot traverse"):
+                        local_link_target(root / "guide.md", repeated, paths)
+                    return
+                previous = link
+            self.skipTest("The host can traverse all 64 links")
+
     @unittest.skipUnless(os.name == "posix", "Requires POSIX symlink resolution")
     def test_symlink_requires_a_populated_intermediate_directory(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -365,8 +460,14 @@ class DocumentationTests(unittest.TestCase):
             subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
             (root / ".gitignore").write_text(".local/\nhidden-dir\n", encoding="utf-8")
             (root / ".local").mkdir()
-            (root / "docs").mkdir()
-            (root / "docs/guide.md").touch()
+            (root / "docs/pages").mkdir(parents=True)
+            (root / "docs/pages/guide.md").touch()
+            (root / "docs/index.md").touch()
+            page = root / "links.md"
+            page.write_text(
+                "[guide](manual/guide.md) [index](manual/../index.md)",
+                encoding="utf-8",
+            )
             (root / "excluded").mkdir()
             external = root.parent / "external.md"
             (root / ".local/notes.md").touch()
@@ -381,7 +482,7 @@ class DocumentationTests(unittest.TestCase):
                 (root / "via-ignored.md").symlink_to(".local/hidden")
                 (root / "hidden-dir").symlink_to(".", target_is_directory=True)
                 (root / "via-dir.md").symlink_to("hidden-dir/guide.md")
-                (root / "manual").symlink_to("docs", target_is_directory=True)
+                (root / "manual").symlink_to("docs/pages", target_is_directory=True)
                 (root / "excluded/only.md").symlink_to(external)
                 (root / "unpopulated").symlink_to("excluded", target_is_directory=True)
             except OSError as exc:
@@ -391,6 +492,10 @@ class DocumentationTests(unittest.TestCase):
 
             paths = repository_paths(root)
             self.assertIn(root / "manual", paths)
+            self.assertEqual(
+                list(local_targets(page, paths)),
+                [root / "docs/pages/guide.md", root / "docs/index.md"],
+            )
             self.assertNotIn(root / "excluded", paths)
             self.assertNotIn(root / "unpopulated", paths)
             with patch.object(Path, "read_text") as read:

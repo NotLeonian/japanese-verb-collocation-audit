@@ -57,9 +57,11 @@ def fixture_git_env() -> dict[str, str]:
 
 
 def init_fixture_repository(root: Path) -> None:
-    """Keep global ignore patterns out of the untracked test fixtures."""
+    """Keep Git templates and global ignore patterns out of test fixtures."""
     env = fixture_git_env()
-    subprocess.run(["git", "init", "--quiet"], cwd=root, env=env, check=True)
+    subprocess.run(
+        ["git", "init", "--quiet", "--template="], cwd=root, env=env, check=True
+    )
     excludes = root / ".git" / "empty-excludes"
     excludes.touch()
     subprocess.run(
@@ -171,7 +173,10 @@ def local_link_target(document: Path, path: str, paths: set[Path]) -> Path:
     """Follow directory links in order, retaining the final name for inventory checks."""
     path = path.replace(os.sep, "/")
     base = ROOT if path.startswith("/") else document.parent
-    current = base
+    # Resolve only the parent so a symlinked file keeps its own link base.
+    current = base.resolve(strict=True)
+    if current != base and current not in paths:
+        raise AssertionError(f"Directory outside the Git inventory: {current}")
     parts = path.split("/")
     for index, part in enumerate(parts):
         if part in ("", "."):
@@ -406,10 +411,14 @@ class DocumentationTests(unittest.TestCase):
             base = Path(tmp).resolve()
             root = base / "repo"
             root.mkdir()
-            (base / "ignore").write_text("docs/\n", encoding="utf-8")
+            template = base / "template"
+            excludes = template / "info/exclude"
+            excludes.parent.mkdir(parents=True)
+            excludes.write_text("docs/\n", encoding="utf-8")
             config = base / "gitconfig"
             config.write_text(
-                f'[core]\n    excludesFile = "{(base / "ignore").as_posix()}"\n',
+                f'[core]\n    excludesFile = "{excludes.as_posix()}"\n'
+                f'[init]\n    templateDir = "{template.as_posix()}"\n',
                 encoding="utf-8",
             )
             with patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)):
@@ -559,6 +568,37 @@ class DocumentationTests(unittest.TestCase):
 
             (root / "docs/page.md").touch()
             self.assertIn(alias, repository_paths(root))
+
+    def test_relative_links_under_a_symlinked_document_parent(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            guide = root / "content/guide"
+            guide.mkdir(parents=True)
+            (guide / "index.md").write_text(
+                "[guide](guide.md) [home](../home.md)", encoding="utf-8"
+            )
+            (guide / "guide.md").touch()
+            (root / "content/home.md").touch()
+            try:
+                (root / "docs").symlink_to(
+                    guide.relative_to(root), target_is_directory=True
+                )
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Creating symlinks requires Windows privileges")
+                raise
+
+            # Git still lists the old index.md until the directory move is staged.
+            names = (
+                b"docs\0docs/index.md\0content/guide/index.md\0"
+                b"content/guide/guide.md\0content/home.md\0"
+            )
+            with patch.object(subprocess, "check_output", return_value=names):
+                paths = repository_paths(root)
+            self.assertEqual(
+                list(local_targets(root / "docs/index.md", paths)),
+                [guide / "guide.md", root / "content/home.md"],
+            )
 
     def test_markdown_symlinks_stay_within_git_inventory(self) -> None:
         with TemporaryDirectory() as tmp:

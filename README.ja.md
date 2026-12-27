@@ -45,12 +45,17 @@ codex plugin add japanese-verb-collocation-audit@japanese-verb-collocation-audit
 Codex は、Git が無視しているファイルも含め、このディレクトリの中身をすべてキャッシュにコピーします。
 `.env` や `.venv/` はリポジトリのルートに置いてください。
 
-スキルだけを使う場合は、プラグインをインストールする代わりに、リポジトリのルートで次のコマンドを実行します。
-自動で選択されないようにする設定が `agents/openai.yaml` にあるため、ディレクトリごとコピーしてください。
+スキルだけをインストールする場合も、インストール済みのスキルを更新する場合も、リポジトリのルートで次のコマンドを実行します。
+`rsync` を使って、`agents/openai.yaml` を含むディレクトリ全体を同期します。
+このファイルには、スキルが自動で選択されないようにする設定があります。
+
+このコマンドは、インストール先で編集したファイルを上書きし、コピー元にないファイルを削除します。
+残したい変更がある場合は、あらかじめバックアップを取ってください。
+インストール先がシンボリックリンクの場合は、このコマンドを実行せずにリンク先を直接更新してください。
 
 ```console
 mkdir -p "$HOME/.agents/skills"
-cp -R plugin/skills/japanese-verb-collocation-audit "$HOME/.agents/skills/"
+rsync -a --checksum --delete plugin/skills/japanese-verb-collocation-audit/ "$HOME/.agents/skills/japanese-verb-collocation-audit/"
 ```
 
 インストールした後は、新しい Codex スレッドを開始してください。
@@ -124,8 +129,8 @@ $japanese-nominalization-audit $japanese-verb-collocation-audit
 ## 構成を確認する
 
 ```console
-python -m json.tool plugin/.codex-plugin/plugin.json
-python -m json.tool .agents/plugins/marketplace.json
+python3 -m json.tool plugin/.codex-plugin/plugin.json
+python3 -m json.tool .agents/plugins/marketplace.json
 git diff --check
 ```
 
@@ -140,7 +145,9 @@ python -B -m unittest discover -s tests -p 'test_*.py' -v
 
 テストでは、マーケットプレイスが `plugin/` を参照していることと、そこにプラグインのマニフェスト、スキルの定義、呼び出し方を指定する設定ファイルだけが含まれていることを確認します。
 スキルが自動で選択されないように設定されていることも確認します。
-また、Git が追跡している Markdown 文書と、未追跡でも Git が無視していない Markdown 文書を調べ、相対リンクが指すファイルの有無を確認します。
+リンクの検査では、Git が追跡しているファイルと、未追跡でも Git が無視していないファイルを対象とします。
+Markdown 文書内の相対リンクが、これらのファイルのいずれかを指していることを確認します。
+ディレクトリへのリンクは、その配下に該当するファイルが一つでもあれば有効とします。
 
 GitHub Actions では、pull request を作成、更新したときと、`main` に push したときに、Windows、macOS、Ubuntu でテストを実行します。
 手動でも実行できます。

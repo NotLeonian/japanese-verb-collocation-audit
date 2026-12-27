@@ -62,9 +62,12 @@ mypy --config-file tests/pyproject.toml tests/test_repository.py
 pyright --project tests/pyproject.toml tests/test_repository.py
 ```
 
-The link checks use Git to locate Markdown documents and `markdown-it-py`
-to parse Markdown links and images. They check local file paths only.
-They do not validate fragments, raw HTML, or remote URLs.
+The link checks use `markdown-it-py` to parse Markdown links and images.
+The same Git inventory applies to documents and local link targets. It
+includes tracked files and non-ignored untracked files present in the
+working tree, plus their parent directories within the repository.
+The checks exclude Git metadata and do not validate fragments, raw HTML,
+or remote URLs.
 
 ## Behavioral checks
 

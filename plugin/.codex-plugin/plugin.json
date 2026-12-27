@@ -25,7 +25,7 @@
 		"category": "Productivity",
 		"capabilities": [],
 		"defaultPrompt": [
-			"Use $japanese-verb-collocation-audit:japanese-verb-collocation-audit to review the following Japanese text without editing it."
+			"$japanese-verb-collocation-audit:japanese-verb-collocation-audit Review this Japanese text without editing it."
 		]
 	}
 }

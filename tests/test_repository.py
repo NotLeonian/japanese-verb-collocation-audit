@@ -1,10 +1,12 @@
 """Check the Codex package and documentation without invoking an agent."""
 
 import json
+import os
 import subprocess
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -34,15 +36,20 @@ def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
 
 
-def documents() -> Iterator[Path]:
+def repository_paths(root: Path) -> set[Path]:
+    """Collect existing files Git can publish and the directories they populate."""
     files = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-        cwd=ROOT,
+        cwd=root,
     )
+    paths: set[Path] = set()
     for name in files.decode("utf-8").split("\0"):
-        path = ROOT / name
-        if path.suffix.lower() in {".md", ".markdown"} and path.is_file():
-            yield path
+        relative = Path(name)
+        if ".git" in relative.parts or not (root / relative).is_file():
+            continue
+        paths.add(root / relative)
+        paths.update(root / parent for parent in relative.parents)
+    return paths
 
 
 def local_targets(document: Path) -> Iterator[Path]:
@@ -56,7 +63,8 @@ def local_targets(document: Path) -> Iterator[Path]:
             if not url.scheme and not url.netloc and url.path:
                 path = unquote(url.path)
                 base = ROOT if path.startswith("/") else document.parent
-                yield (base / path.lstrip("/")).resolve()
+                # Keep the linked name so ignored symlinks cannot pass as tracked files.
+                yield Path(os.path.normpath(base / path.lstrip("/")))
 
 
 class PluginTests(unittest.TestCase):
@@ -96,7 +104,11 @@ class PluginTests(unittest.TestCase):
         prompts = plugin["interface"]["defaultPrompt"]
         self.assertIsInstance(prompts, list)
         self.assertTrue(prompts)
+        # Submission limits are stricter than those in some local Codex versions.
+        self.assertLessEqual(len(prompts), 3)
         for prompt in prompts:
+            self.assertIsInstance(prompt, str)
+            self.assertLessEqual(len(prompt), 128)
             self.assertIn(f"${NAME}:{NAME}", prompt.split())
 
     def test_single_skill_discoverable_from_manifest(self) -> None:
@@ -149,7 +161,8 @@ class DocumentationTests(unittest.TestCase):
                 }
                 self.assertIn(f"codex plugin add {NAME}@{NAME}", commands)
                 self.assertIn(
-                    f'cp -R {SKILL.relative_to(ROOT).as_posix()} "$HOME/.agents/skills/"',
+                    f"rsync -a --checksum --delete {SKILL.relative_to(ROOT).as_posix()}/ "
+                    f'"$HOME/.agents/skills/{NAME}/"',
                     commands,
                 )
                 self.assertIn(f"${NAME}:{NAME}", prompts)
@@ -162,14 +175,37 @@ class DocumentationTests(unittest.TestCase):
             self.assertIn(other, targets)
             self.assertIn(SKILL / "SKILL.md", targets)
 
+    def test_repository_paths_exclude_local_files_and_empty_directories(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            (root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+            (root / ".venv").mkdir()
+            (root / ".venv/pyvenv.cfg").touch()
+            (root / "empty").mkdir()
+            (root / "docs/guide").mkdir(parents=True)
+            (root / "docs/guide/page.md").touch()
+
+            paths = repository_paths(root)
+            for name in (".git", ".git/config", ".venv", ".venv/pyvenv.cfg", "empty"):
+                self.assertNotIn(root / name, paths)
+            for name in (".", "docs", "docs/guide", "docs/guide/page.md"):
+                self.assertIn(root / name, paths)
+
     def test_local_links_resolve_inside_repository(self) -> None:
-        pages = set(documents())
+        paths = repository_paths(ROOT)
+        pages = {
+            path
+            for path in paths
+            if path.suffix.lower() in {".md", ".markdown"} and path.is_file()
+        }
         self.assertTrue(pages.issuperset((*READMES, SKILL / "SKILL.md")))
         for page in pages:
             for target in local_targets(page):
                 with self.subTest(document=page.relative_to(ROOT), target=target):
-                    self.assertTrue(target.is_relative_to(ROOT))
-                    self.assertTrue(target.exists())
+                    self.assertIn(target, paths)
+                    if target.is_symlink():
+                        self.assertIn(target.resolve(), paths)
 
     def test_ci_commands_are_documented(self) -> None:
         workflow = yaml.safe_load(

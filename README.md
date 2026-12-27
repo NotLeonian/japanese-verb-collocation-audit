@@ -56,13 +56,17 @@ The marketplace points to `plugin/`. Codex copies that directory into its
 cache, including any files that Git ignores there. Keep local files such as
 `.env` and `.venv/` at the repository root.
 
-To use the skill on its own, run the following from the repository root
-instead of installing the plugin. Copy the entire directory to include the
-explicit invocation policy in `agents/openai.yaml`.
+To install or update the standalone skill, run the following from the
+repository root with `rsync` installed. This also copies the explicit
+invocation policy in `agents/openai.yaml`.
+
+The command replaces local edits and deletes files that are no longer part
+of this skill. Back up any changes you want to keep. If the destination is
+a symbolic link, update its source directly instead.
 
 ```console
 mkdir -p "$HOME/.agents/skills"
-cp -R plugin/skills/japanese-verb-collocation-audit "$HOME/.agents/skills/"
+rsync -a --checksum --delete plugin/skills/japanese-verb-collocation-audit/ "$HOME/.agents/skills/japanese-verb-collocation-audit/"
 ```
 
 Start a new Codex thread after installation.
@@ -141,8 +145,8 @@ retained, unresolved questions, and issues outside the requested scope.
 ## Verification
 
 ```console
-python -m json.tool plugin/.codex-plugin/plugin.json
-python -m json.tool .agents/plugins/marketplace.json
+python3 -m json.tool plugin/.codex-plugin/plugin.json
+python3 -m json.tool .agents/plugins/marketplace.json
 git diff --check
 ```
 
@@ -158,9 +162,10 @@ python -B -m unittest discover -s tests -p 'test_*.py' -v
 
 The tests check that the marketplace points to `plugin/` and that it contains
 only the plugin manifest, skill definition, and invocation settings.
-They verify skill discovery and the explicit invocation policy and check
-relative link targets in tracked and non-ignored untracked Markdown files
-in the Git working tree.
+They verify skill discovery and the explicit invocation policy. The link
+checks cover tracked files and untracked files that Git does not ignore.
+Local Markdown links must point to a file in that set or to a directory
+containing at least one such file.
 
 GitHub Actions runs the checks on Windows, macOS, and Ubuntu for pull
 requests, pushes to `main`, and manual runs. These checks cannot evaluate

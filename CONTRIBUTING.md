@@ -62,7 +62,9 @@ mypy --config-file tests/pyproject.toml tests/test_repository.py
 pyright --project tests/pyproject.toml tests/test_repository.py
 ```
 
-The link checks use `markdown-it-py` to parse Markdown links and images.
+The link checks use `markdown-it-py` with the footnote plugin from
+`mdit-py-plugins`. They check links and images inside footnotes and
+ignore the footnote markers themselves.
 The same Git inventory applies to documents and local link targets. It
 includes tracked files and non-ignored untracked files present in the
 working tree, plus their parent directories within the repository.

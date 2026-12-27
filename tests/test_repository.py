@@ -17,6 +17,7 @@ from urllib.parse import unquote_to_bytes, urlsplit
 
 import yaml
 from markdown_it import MarkdownIt
+from mdit_py_plugins.footnote import footnote_plugin
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "japanese-verb-collocation-audit"
@@ -25,7 +26,11 @@ SKILL = PLUGIN_ROOT / "skills" / NAME
 PLUGIN = PLUGIN_ROOT / ".codex-plugin/plugin.json"
 MARKETPLACE = ROOT / ".agents/plugins/marketplace.json"
 READMES = (ROOT / "README.md", ROOT / "README.ja.md")
-MARKDOWN = MarkdownIt("commonmark").enable("table")
+MARKDOWN = (
+    MarkdownIt("commonmark")
+    .enable("table")
+    .use(footnote_plugin, inline=False, move_to_end=False)
+)
 
 
 def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -41,14 +46,26 @@ def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
 
 
+def fixture_git_env() -> dict[str, str]:
+    """Keep global and system config, but prevent hooks from redirecting Git."""
+    config = {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"}
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith("GIT_") or name in config
+    }
+
+
 def init_fixture_repository(root: Path) -> None:
     """Keep global ignore patterns out of the untracked test fixtures."""
-    subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+    env = fixture_git_env()
+    subprocess.run(["git", "init", "--quiet"], cwd=root, env=env, check=True)
     excludes = root / ".git" / "empty-excludes"
     excludes.touch()
     subprocess.run(
         ["git", "config", "--local", "core.excludesFile", excludes.as_posix()],
         cwd=root,
+        env=env,
         check=True,
     )
 
@@ -92,6 +109,7 @@ def repository_paths(root: Path) -> set[Path]:
     names = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root,
+        env=None if root == ROOT else fixture_git_env(),
     )
     files: set[Path] = set()
     links: dict[Path, Path] = {}
@@ -332,6 +350,21 @@ class DocumentationTests(unittest.TestCase):
             self.assertIn(other, targets)
             self.assertIn(SKILL / "SKILL.md", targets)
 
+    def test_local_targets_in_japanese_footnotes(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            page = root / "links.md"
+            page.write_text(
+                "本文[^1]。詳細[^2]。\n\n"
+                "[^1]: 補足です。\n"
+                "[^2]: [手順](guide.md)と![図](diagram.png)を参照してください。\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                list(local_targets(page, {page})),
+                [root / "guide.md", root / "diagram.png"],
+            )
+
     def test_remote_placeholders_do_not_interrupt_local_link_checks(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -342,6 +375,31 @@ class DocumentationTests(unittest.TestCase):
             page.write_text(f"{remote} [bad](missing/../guide.md)", encoding="utf-8")
             with self.assertRaisesRegex(AssertionError, "missing"):
                 list(local_targets(page, {page}))
+
+    def test_fixture_git_commands_are_isolated_from_the_caller(self) -> None:
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            caller = base / "caller"
+            caller.mkdir()
+            init_fixture_repository(caller)
+            config = caller / ".git/config"
+            original = config.read_bytes()
+
+            root = base / "fixture"
+            root.mkdir()
+            (root / "guide.md").touch()
+            with patch.dict(
+                os.environ,
+                GIT_DIR=str(caller / ".git"),
+                GIT_WORK_TREE=str(caller),
+                GIT_COMMON_DIR=str(caller / ".git"),
+                GIT_INDEX_FILE=str(caller / ".git/index"),
+            ):
+                init_fixture_repository(root)
+                paths = repository_paths(root)
+
+            self.assertEqual(config.read_bytes(), original)
+            self.assertIn(root / "guide.md", paths)
 
     def test_fixture_ignores_global_excludes_but_honors_gitignore(self) -> None:
         with TemporaryDirectory() as tmp:

@@ -41,12 +41,16 @@ codex plugin marketplace add "$PWD"
 codex plugin add japanese-verb-collocation-audit@japanese-verb-collocation-audit
 ```
 
+マーケットプレイスでは、プラグインの配布元に `plugin/` を指定しています。
+Codex は、Git が無視しているファイルも含め、このディレクトリの中身をすべてキャッシュにコピーします。
+`.env` や `.venv/` はリポジトリのルートに置いてください。
+
 スキルだけを使う場合は、プラグインをインストールする代わりに、リポジトリのルートで次のコマンドを実行します。
 自動で選択されないようにする設定が `agents/openai.yaml` にあるため、ディレクトリごとコピーしてください。
 
 ```console
 mkdir -p "$HOME/.agents/skills"
-cp -R skills/japanese-verb-collocation-audit "$HOME/.agents/skills/"
+cp -R plugin/skills/japanese-verb-collocation-audit "$HOME/.agents/skills/"
 ```
 
 インストールした後は、新しい Codex スレッドを開始してください。
@@ -104,7 +108,7 @@ $japanese-nominalization-audit $japanese-verb-collocation-audit
 
 ## このスキルが保証しないこと
 
-このスキルは、エージェントが監査の際に何を確認するかを [SKILL.md](skills/japanese-verb-collocation-audit/SKILL.md) に記述したものです。
+このスキルは、エージェントが監査の際に何を確認するかを [SKILL.md](plugin/skills/japanese-verb-collocation-audit/SKILL.md) に記述したものです。
 日本語全般の校正や翻訳、実装が仕様に従っているかどうかの検証は行いません。
 
 検索結果だけで、表現がその分野で定着しているかどうかを判断することはできません。
@@ -120,7 +124,7 @@ $japanese-nominalization-audit $japanese-verb-collocation-audit
 ## 構成を確認する
 
 ```console
-python -m json.tool .codex-plugin/plugin.json
+python -m json.tool plugin/.codex-plugin/plugin.json
 python -m json.tool .agents/plugins/marketplace.json
 git diff --check
 ```
@@ -134,7 +138,7 @@ python -m pip install --disable-pip-version-check -r tests/requirements.txt
 python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-テストでは、プラグインとマーケットプレイスの設定が一致していることや、スキルを検出するために必要なファイルが揃っていることを確認します。
+テストでは、マーケットプレイスが `plugin/` を参照していることと、そこにプラグインのマニフェスト、スキルの定義、呼び出し方を指定する設定ファイルだけが含まれていることを確認します。
 スキルが自動で選択されないように設定されていることも確認します。
 また、Git が追跡している Markdown 文書と、未追跡でも Git が無視していない Markdown 文書を調べ、相対リンクが指すファイルの有無を確認します。
 
@@ -150,18 +154,19 @@ japanese-verb-collocation-audit/
 ├── .agents/
 │   └── plugins/
 │       └── marketplace.json
-├── .codex-plugin/
-│   └── plugin.json
 ├── .github/
 │   ├── workflows/
 │   │   └── ci.yml
 │   ├── dependabot.yml
 │   └── FUNDING.yml
-├── skills/
-│   └── japanese-verb-collocation-audit/
-│       ├── agents/
-│       │   └── openai.yaml
-│       └── SKILL.md
+├── plugin/
+│   ├── .codex-plugin/
+│   │   └── plugin.json
+│   └── skills/
+│       └── japanese-verb-collocation-audit/
+│           ├── agents/
+│           │   └── openai.yaml
+│           └── SKILL.md
 ├── tests/
 │   ├── pyproject.toml
 │   ├── requirements.txt

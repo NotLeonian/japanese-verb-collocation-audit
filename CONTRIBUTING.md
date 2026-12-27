@@ -9,7 +9,7 @@ particles, and other complements in technical documentation. Explain the
 operation a reader would infer from the original wording and how the proposed
 change affects that reading.
 
-[SKILL.md](skills/japanese-verb-collocation-audit/SKILL.md) defines the audit.
+[SKILL.md](plugin/skills/japanese-verb-collocation-audit/SKILL.md) defines the audit.
 Keep the skill usable on its own and preserve explicit invocation. Changes
 to the treatment of noun phrases belong in
 [`japanese-nominalization-audit`](https://github.com/NotLeonian/japanese-nominalization-audit).
@@ -25,7 +25,14 @@ evidence of an operation from evidence of accepted wording. Include a case
 where a superficially similar expression should stay as written. Use original
 examples or material with a license that allows reuse. Remove private data.
 
-The plugin version in `.codex-plugin/plugin.json` tracks packaging changes.
+## Packaging
+
+Keep only distributable files in `plugin/`. Codex copies the whole source
+directory to its cache, including Git-ignored files. Keep local settings,
+virtual environments, and test artifacts outside it. If you add a file to
+the package, update the expected file set in [the tests](tests/test_repository.py).
+
+The plugin version in `plugin/.codex-plugin/plugin.json` tracks packaging changes.
 The version in the skill's front matter tracks changes to the instructions.
 Update the applicable version or versions independently.
 

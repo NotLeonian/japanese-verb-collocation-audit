@@ -8,7 +8,7 @@
 			"name": "japanese-verb-collocation-audit",
 			"source": {
 				"source": "local",
-				"path": "./"
+				"path": "./plugin"
 			},
 			"policy": {
 				"installation": "AVAILABLE",

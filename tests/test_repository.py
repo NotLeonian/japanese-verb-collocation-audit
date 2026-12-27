@@ -13,8 +13,9 @@ from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "japanese-verb-collocation-audit"
-SKILL = ROOT / "skills" / NAME
-PLUGIN = ROOT / ".codex-plugin/plugin.json"
+PLUGIN_ROOT = ROOT / "plugin"
+SKILL = PLUGIN_ROOT / "skills" / NAME
+PLUGIN = PLUGIN_ROOT / ".codex-plugin/plugin.json"
 MARKETPLACE = ROOT / ".agents/plugins/marketplace.json"
 READMES = (ROOT / "README.md", ROOT / "README.ja.md")
 MARKDOWN = MarkdownIt("commonmark").enable("table")
@@ -71,9 +72,20 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(entry["category"], plugin["interface"]["category"])
         self.assertEqual(entry["source"]["source"], "local")
         self.assertTrue(entry["source"]["path"].startswith("./"))
-        self.assertEqual((ROOT / entry["source"]["path"]).resolve(), ROOT)
+        self.assertEqual((ROOT / entry["source"]["path"]).resolve(), PLUGIN_ROOT)
         self.assertEqual(entry["policy"]["installation"], "AVAILABLE")
         self.assertEqual(entry["policy"]["authentication"], "ON_INSTALL")
+
+    def test_plugin_contains_only_distributable_files(self) -> None:
+        # Codex copies the entire local source, including files ignored by Git.
+        files = set()
+        for path in PLUGIN_ROOT.rglob("*"):
+            self.assertFalse(path.is_symlink(), path)
+            if not path.is_dir():
+                files.add(path)
+        self.assertEqual(
+            files, {PLUGIN, SKILL / "SKILL.md", SKILL / "agents/openai.yaml"}
+        )
 
     def test_plugin_identity_and_prompt(self) -> None:
         plugin = load_json(PLUGIN)
@@ -88,8 +100,8 @@ class PluginTests(unittest.TestCase):
             self.assertIn(f"${NAME}:{NAME}", prompt.split())
 
     def test_single_skill_discoverable_from_manifest(self) -> None:
-        directory = (ROOT / load_json(PLUGIN)["skills"]).resolve()
-        self.assertEqual(directory, ROOT / "skills")
+        directory = (PLUGIN_ROOT / load_json(PLUGIN)["skills"]).resolve()
+        self.assertEqual(directory, PLUGIN_ROOT / "skills")
         self.assertEqual(list(directory.glob("*/SKILL.md")), [SKILL / "SKILL.md"])
         definition = (SKILL / "SKILL.md").read_text(encoding="utf-8")
         prefix, header, body = definition.split("---\n", 2)
@@ -136,6 +148,10 @@ class DocumentationTests(unittest.TestCase):
                     if token.type == "fence" and token.info == "text"
                 }
                 self.assertIn(f"codex plugin add {NAME}@{NAME}", commands)
+                self.assertIn(
+                    f'cp -R {SKILL.relative_to(ROOT).as_posix()} "$HOME/.agents/skills/"',
+                    commands,
+                )
                 self.assertIn(f"${NAME}:{NAME}", prompts)
                 self.assertIn(f"${NAME}", prompts)
                 self.assertIn(f"$japanese-nominalization-audit ${NAME}", prompts)

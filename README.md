@@ -52,13 +52,17 @@ codex plugin marketplace add "$PWD"
 codex plugin add japanese-verb-collocation-audit@japanese-verb-collocation-audit
 ```
 
+The marketplace points to `plugin/`. Codex copies that directory into its
+cache, including any files that Git ignores there. Keep local files such as
+`.env` and `.venv/` at the repository root.
+
 To use the skill on its own, run the following from the repository root
 instead of installing the plugin. Copy the entire directory to include the
 explicit invocation policy in `agents/openai.yaml`.
 
 ```console
 mkdir -p "$HOME/.agents/skills"
-cp -R skills/japanese-verb-collocation-audit "$HOME/.agents/skills/"
+cp -R plugin/skills/japanese-verb-collocation-audit "$HOME/.agents/skills/"
 ```
 
 Start a new Codex thread after installation.
@@ -119,7 +123,7 @@ contract supports changing `返します` to `送出します`.
 
 ## Limitations
 
-[SKILL.md](skills/japanese-verb-collocation-audit/SKILL.md) provides
+[SKILL.md](plugin/skills/japanese-verb-collocation-audit/SKILL.md) provides
 instructions for an agent. General proofreading, translation, and verifying
 an implementation against its specification are outside the audit.
 
@@ -137,7 +141,7 @@ retained, unresolved questions, and issues outside the requested scope.
 ## Verification
 
 ```console
-python -m json.tool .codex-plugin/plugin.json
+python -m json.tool plugin/.codex-plugin/plugin.json
 python -m json.tool .agents/plugins/marketplace.json
 git diff --check
 ```
@@ -152,8 +156,9 @@ python -m pip install --disable-pip-version-check -r tests/requirements.txt
 python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-The tests cross-check the plugin and marketplace settings, the files needed
-for skill discovery, and the explicit invocation policy. They also check
+The tests check that the marketplace points to `plugin/` and that it contains
+only the plugin manifest, skill definition, and invocation settings.
+They verify skill discovery and the explicit invocation policy and check
 relative link targets in tracked and non-ignored untracked Markdown files
 in the Git working tree.
 
@@ -170,18 +175,19 @@ japanese-verb-collocation-audit/
 ├── .agents/
 │   └── plugins/
 │       └── marketplace.json
-├── .codex-plugin/
-│   └── plugin.json
 ├── .github/
 │   ├── workflows/
 │   │   └── ci.yml
 │   ├── dependabot.yml
 │   └── FUNDING.yml
-├── skills/
-│   └── japanese-verb-collocation-audit/
-│       ├── agents/
-│       │   └── openai.yaml
-│       └── SKILL.md
+├── plugin/
+│   ├── .codex-plugin/
+│   │   └── plugin.json
+│   └── skills/
+│       └── japanese-verb-collocation-audit/
+│           ├── agents/
+│           │   └── openai.yaml
+│           └── SKILL.md
 ├── tests/
 │   ├── pyproject.toml
 │   ├── requirements.txt

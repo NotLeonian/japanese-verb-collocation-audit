@@ -7,7 +7,8 @@ import unittest
 from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, ClassVar
+from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 import yaml
@@ -42,18 +43,31 @@ def repository_paths(root: Path) -> set[Path]:
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root,
     )
+    listed = {
+        root / name
+        for name in files.decode("utf-8").split("\0")
+        if name and ".git" not in Path(name).parts
+    }
     paths: set[Path] = set()
-    for name in files.decode("utf-8").split("\0"):
-        relative = Path(name)
-        if ".git" in relative.parts or not (root / relative).is_file():
+    for path in listed:
+        # Git lists a symlink by name, even if its destination is outside this set.
+        source = path.resolve()
+        if source not in listed or not source.is_file():
             continue
-        paths.add(root / relative)
-        paths.update(root / parent for parent in relative.parents)
+        paths.add(path)
+        paths.update(root / parent for parent in path.relative_to(root).parents)
     return paths
 
 
-def local_targets(document: Path) -> Iterator[Path]:
-    for token in MARKDOWN.parse(document.read_text(encoding="utf-8")):
+def read_markdown(document: Path, paths: set[Path]) -> str:
+    source = document.resolve()
+    if document not in paths or source not in paths:
+        raise ValueError(f"Markdown file outside the Git inventory: {document}")
+    return source.read_text(encoding="utf-8")
+
+
+def local_targets(document: Path, paths: set[Path]) -> Iterator[Path]:
+    for token in MARKDOWN.parse(read_markdown(document, paths)):
         for child in token.children or []:
             if child.type not in {"link_open", "image"}:
                 continue
@@ -115,7 +129,7 @@ class PluginTests(unittest.TestCase):
         directory = (PLUGIN_ROOT / load_json(PLUGIN)["skills"]).resolve()
         self.assertEqual(directory, PLUGIN_ROOT / "skills")
         self.assertEqual(list(directory.glob("*/SKILL.md")), [SKILL / "SKILL.md"])
-        definition = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+        definition = read_markdown(SKILL / "SKILL.md", repository_paths(ROOT))
         prefix, header, body = definition.split("---\n", 2)
         self.assertEqual(prefix, "")
         fields = yaml.safe_load(header)
@@ -144,10 +158,16 @@ class PluginTests(unittest.TestCase):
 
 
 class DocumentationTests(unittest.TestCase):
+    paths: ClassVar[set[Path]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.paths = repository_paths(ROOT)
+
     def test_documented_installation_and_invocations(self) -> None:
         for readme in READMES:
             with self.subTest(readme=readme.name):
-                tokens = MARKDOWN.parse(readme.read_text(encoding="utf-8"))
+                tokens = MARKDOWN.parse(read_markdown(readme, self.paths))
                 commands = {
                     line
                     for token in tokens
@@ -171,7 +191,7 @@ class DocumentationTests(unittest.TestCase):
 
     def test_readmes_link_to_each_other_and_skill(self) -> None:
         for readme, other in (READMES, READMES[::-1]):
-            targets = set(local_targets(readme))
+            targets = set(local_targets(readme, self.paths))
             self.assertIn(other, targets)
             self.assertIn(SKILL / "SKILL.md", targets)
 
@@ -192,20 +212,48 @@ class DocumentationTests(unittest.TestCase):
             for name in (".", "docs", "docs/guide", "docs/guide/page.md"):
                 self.assertIn(root / name, paths)
 
+    def test_markdown_symlinks_stay_within_git_inventory(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            (root / ".gitignore").write_text(".local/\n", encoding="utf-8")
+            (root / ".local").mkdir()
+            external = root.parent / "external.md"
+            (root / ".local/notes.md").touch()
+            external.touch()
+            (root / "guide.md").write_text("[link](next.md)", encoding="utf-8")
+            try:
+                (root / "notes.md").symlink_to(".local/notes.md")
+                (root / "outside.md").symlink_to(external)
+                (root / "alias.md").symlink_to("guide.md")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Creating symlinks requires Windows privileges")
+                raise
+
+            paths = repository_paths(root)
+            with patch.object(Path, "read_text") as read:
+                for name in ("notes.md", "outside.md"):
+                    self.assertNotIn(root / name, paths)
+                    with self.assertRaises(ValueError):
+                        list(local_targets(root / name, paths))
+                read.assert_not_called()
+            self.assertEqual(
+                list(local_targets(root / "alias.md", paths)), [root / "next.md"]
+            )
+
     def test_local_links_resolve_inside_repository(self) -> None:
-        paths = repository_paths(ROOT)
         pages = {
             path
-            for path in paths
+            for path in self.paths
             if path.suffix.lower() in {".md", ".markdown"} and path.is_file()
         }
         self.assertTrue(pages.issuperset((*READMES, SKILL / "SKILL.md")))
         for page in pages:
-            for target in local_targets(page):
+            for target in local_targets(page, self.paths):
                 with self.subTest(document=page.relative_to(ROOT), target=target):
-                    self.assertIn(target, paths)
-                    if target.is_symlink():
-                        self.assertIn(target.resolve(), paths)
+                    self.assertIn(target, self.paths)
 
     def test_ci_commands_are_documented(self) -> None:
         workflow = yaml.safe_load(
@@ -215,13 +263,13 @@ class DocumentationTests(unittest.TestCase):
         commands = [
             step["run"] for step in steps if "run" in step and "\n" not in step["run"]
         ]
-        guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        guide = read_markdown(ROOT / "CONTRIBUTING.md", self.paths)
         for command in commands:
             self.assertIn(command, guide.splitlines())
             if command.startswith("python "):
                 for readme in READMES:
                     self.assertIn(
-                        command, readme.read_text(encoding="utf-8").splitlines()
+                        command, read_markdown(readme, self.paths).splitlines()
                     )
 
 

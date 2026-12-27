@@ -66,6 +66,8 @@ The link checks use `markdown-it-py` to parse Markdown links and images.
 The same Git inventory applies to documents and local link targets. It
 includes tracked files and non-ignored untracked files present in the
 working tree, plus their parent directories within the repository.
+The checker reads a symlinked Markdown document only when both the link
+and its resolved destination belong to that inventory.
 The checks exclude Git metadata and do not validate fragments, raw HTML,
 or remote URLs.
 

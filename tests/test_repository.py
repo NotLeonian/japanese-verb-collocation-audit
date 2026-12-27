@@ -45,14 +45,18 @@ def repository_paths(root: Path) -> set[Path]:
     )
     listed = {
         root / name
-        for name in files.decode("utf-8").split("\0")
+        for name in os.fsdecode(files).split("\0")
         if name and ".git" not in Path(name).parts
     }
     paths: set[Path] = set()
     for path in listed:
-        # Git lists a symlink by name, even if its destination is outside this set.
-        source = path.resolve()
-        if source not in listed or not source.is_file():
+        try:
+            # Non-strict resolution can collapse a missing directory followed by "..".
+            source = path.resolve(strict=True)
+            if source not in listed or not source.is_file():
+                continue
+        except OSError:
+            # Git may list deleted files, broken links, or unusable filenames.
             continue
         paths.add(path)
         paths.update(root / parent for parent in path.relative_to(root).parents)
@@ -60,9 +64,11 @@ def repository_paths(root: Path) -> set[Path]:
 
 
 def read_markdown(document: Path, paths: set[Path]) -> str:
-    source = document.resolve()
-    if document not in paths or source not in paths:
+    if document not in paths:
         raise ValueError(f"Markdown file outside the Git inventory: {document}")
+    source = document.resolve(strict=True)
+    if source not in paths:
+        raise ValueError(f"Markdown destination outside the Git inventory: {source}")
     return source.read_text(encoding="utf-8")
 
 
@@ -211,6 +217,27 @@ class DocumentationTests(unittest.TestCase):
                 self.assertNotIn(root / name, paths)
             for name in (".", "docs", "docs/guide", "docs/guide/page.md"):
                 self.assertIn(root / name, paths)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX filename semantics")
+    def test_non_utf8_git_entry_does_not_abort_inventory(self) -> None:
+        # Git can list a tracked name even if the filesystem cannot represent it.
+        files = "日本語.txt".encode("cp932") + b"\0README.md\0"
+        with patch.object(subprocess, "check_output", return_value=files):
+            self.assertIn(ROOT / "README.md", repository_paths(ROOT))
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlink resolution")
+    def test_symlink_with_missing_intermediate_directory_is_excluded(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            guide = root / "guide.md"
+            guide.touch()
+            alias = root / "alias.md"
+            alias.symlink_to("missing/../guide.md")
+
+            paths = repository_paths(root)
+            self.assertIn(guide, paths)
+            self.assertNotIn(alias, paths)
 
     def test_markdown_symlinks_stay_within_git_inventory(self) -> None:
         with TemporaryDirectory() as tmp:

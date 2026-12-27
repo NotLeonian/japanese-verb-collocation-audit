@@ -38,8 +38,10 @@ def load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
 
 
-def links_are_listed(path: Path, root: Path, listed: set[Path]) -> bool:
-    """Check each symlink after strict resolution has ruled out broken links and loops."""
+def links_are_listed(
+    path: Path, root: Path, listed: set[Path], directories: set[Path]
+) -> bool:
+    """Check each symlink and directory traversed during strict resolution."""
     pending = deque(path.relative_to(root).parts)
     current = root
     while pending:
@@ -52,6 +54,9 @@ def links_are_listed(path: Path, root: Path, listed: set[Path]) -> bool:
 
         child = current / part
         if not child.is_symlink():
+            # Even a directory immediately followed by ".." must exist in Git.
+            if pending and child not in directories:
+                return False
             current = child
             continue
         if child not in listed:
@@ -69,34 +74,53 @@ def links_are_listed(path: Path, root: Path, listed: set[Path]) -> bool:
 
 def repository_paths(root: Path) -> set[Path]:
     """Collect existing files Git can publish and the directories they populate."""
-    files = subprocess.check_output(
+    names = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root,
     )
-    listed: set[Path] = set()
-    for raw_name in files.split(b"\0"):
+    files: set[Path] = set()
+    links: dict[Path, Path] = {}
+    for raw_name in names.split(b"\0"):
         try:
             name = os.fsdecode(raw_name)
         except UnicodeDecodeError:
             # One unrepresentable index entry must not hide the remaining files.
             continue
-        if name and ".git" not in Path(name).parts:
-            listed.add(root / name)
-    paths: set[Path] = set()
-    for path in listed:
+        if not name or ".git" in Path(name).parts:
+            continue
+        path = root / name
         try:
             # Non-strict resolution can collapse a missing directory followed by "..".
             source = path.resolve(strict=True)
-            if source not in listed or not source.is_file():
-                continue
-            if source != path and not links_are_listed(path, root, listed):
-                continue
+            if source != path:
+                links[path] = source
+            elif path.is_file():
+                files.add(path)
         except OSError:
             # Git may list deleted files, broken links, or unusable filenames.
             continue
-        paths.add(path)
-        paths.update(root / parent for parent in path.relative_to(root).parents)
-    return paths
+
+    # Removing an invalid link can leave its parent empty and invalidate other links.
+    while True:
+        listed = files | links.keys()
+        directories = {
+            root / parent
+            for path in listed
+            for parent in path.relative_to(root).parents
+        }
+        rejected: set[Path] = set()
+        for path, source in links.items():
+            try:
+                if (
+                    source not in files and source not in directories
+                ) or not links_are_listed(path, root, listed, directories):
+                    rejected.add(path)
+            except OSError:
+                rejected.add(path)
+        if not rejected:
+            return listed | directories
+        for path in rejected:
+            del links[path]
 
 
 def read_markdown(document: Path, paths: set[Path]) -> str:
@@ -125,7 +149,12 @@ def local_targets(document: Path, paths: set[Path]) -> Iterator[Path]:
                     ) from exc
                 base = ROOT if path.startswith("/") else document.parent
                 # Keep the linked name so ignored symlinks cannot pass as tracked files.
-                yield Path(os.path.normpath(base / path.lstrip("/")))
+                target = Path(os.path.normpath(base / path.lstrip("/")))
+                if path.endswith("/") and (target not in paths or not target.is_dir()):
+                    raise AssertionError(
+                        f"Local link {url.path!r} in {document} requires a directory"
+                    )
+                yield target
 
 
 class PluginTests(unittest.TestCase):
@@ -289,19 +318,45 @@ class DocumentationTests(unittest.TestCase):
                 [b"\x93\xfa\x96\x7b.txt", b"\x94\xfa\x96\x7b.txt"],
             )
 
+    def test_trailing_slash_requires_a_directory(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            page = root / "links.md"
+            (root / "docs").mkdir()
+            (root / "docs/guide.md").touch()
+            (root / "pic.png").touch()
+            paths = {page, root / "docs", root / "docs/guide.md", root / "pic.png"}
+            for link in (
+                "[guide](docs/guide.md/)",
+                "![image](pic.png/)",
+                "[x](pic.png%2F)",
+            ):
+                with self.subTest(link=link):
+                    page.write_text(link, encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, "directory"):
+                        list(local_targets(page, paths))
+            page.write_text("[docs](docs/?view=tree#top)", encoding="utf-8")
+            self.assertEqual(list(local_targets(page, paths)), [root / "docs"])
+
     @unittest.skipUnless(os.name == "posix", "Requires POSIX symlink resolution")
-    def test_symlink_with_missing_intermediate_directory_is_excluded(self) -> None:
+    def test_symlink_requires_a_populated_intermediate_directory(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
             guide = root / "guide.md"
             guide.touch()
             alias = root / "alias.md"
-            alias.symlink_to("missing/../guide.md")
+            alias.symlink_to("docs/../guide.md")
+            self.assertNotIn(alias, repository_paths(root))
 
-            paths = repository_paths(root)
-            self.assertIn(guide, paths)
-            self.assertNotIn(alias, paths)
+            (root / "docs").mkdir()
+            (root / ".gitignore").write_text("docs/local.txt\n", encoding="utf-8")
+            (root / "docs/local.txt").touch()
+            self.assertTrue(alias.is_file())
+            self.assertNotIn(alias, repository_paths(root))
+
+            (root / "docs/page.md").touch()
+            self.assertIn(alias, repository_paths(root))
 
     def test_markdown_symlinks_stay_within_git_inventory(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -310,6 +365,9 @@ class DocumentationTests(unittest.TestCase):
             subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
             (root / ".gitignore").write_text(".local/\nhidden-dir\n", encoding="utf-8")
             (root / ".local").mkdir()
+            (root / "docs").mkdir()
+            (root / "docs/guide.md").touch()
+            (root / "excluded").mkdir()
             external = root.parent / "external.md"
             (root / ".local/notes.md").touch()
             external.touch()
@@ -323,12 +381,18 @@ class DocumentationTests(unittest.TestCase):
                 (root / "via-ignored.md").symlink_to(".local/hidden")
                 (root / "hidden-dir").symlink_to(".", target_is_directory=True)
                 (root / "via-dir.md").symlink_to("hidden-dir/guide.md")
+                (root / "manual").symlink_to("docs", target_is_directory=True)
+                (root / "excluded/only.md").symlink_to(external)
+                (root / "unpopulated").symlink_to("excluded", target_is_directory=True)
             except OSError as exc:
                 if getattr(exc, "winerror", None) == 1314:
                     self.skipTest("Creating symlinks requires Windows privileges")
                 raise
 
             paths = repository_paths(root)
+            self.assertIn(root / "manual", paths)
+            self.assertNotIn(root / "excluded", paths)
+            self.assertNotIn(root / "unpopulated", paths)
             with patch.object(Path, "read_text") as read:
                 for name in ("notes.md", "outside.md", "via-ignored.md", "via-dir.md"):
                     self.assertNotIn(root / name, paths)

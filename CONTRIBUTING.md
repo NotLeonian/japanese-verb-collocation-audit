@@ -66,8 +66,10 @@ The link checks use `markdown-it-py` to parse Markdown links and images.
 The same Git inventory applies to documents and local link targets. It
 includes tracked files and non-ignored untracked files present in the
 working tree, plus their parent directories within the repository.
-Every symlink in a chain and its final destination must belong to that
-inventory. The checker decodes Git filenames and percent-encoded local
+Every symlink, intermediate directory, and final destination in a chain
+must belong to that inventory, even when a directory precedes `..`.
+A link ending in `/` must point to a directory.
+The checker decodes Git filenames and percent-encoded local
 links using the filesystem encoding. It skips individual Git entries the
 host cannot decode and reports any undecodable local link in a document.
 The checks exclude Git metadata and do not validate fragments, raw HTML,

@@ -4,14 +4,19 @@ import errno
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import unittest
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir, contextmanager
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePath, PureWindowsPath
 from stat import S_ISREG
-from tempfile import TemporaryDirectory
-from typing import Any, ClassVar
+from tempfile import TemporaryDirectory, TemporaryFile
+from typing import IO, Any, ClassVar
 from unittest.mock import patch
 from urllib.parse import unquote_to_bytes, urlsplit
 
@@ -24,6 +29,30 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "japanese-verb-collocation-audit"
 PLUGIN_ROOT = ROOT / "plugin"
 SKILL = PLUGIN_ROOT / "skills" / NAME
+POSIX_INSTALL_SHELL = "/bin/sh"
+INSTALLATION_TIMEOUT = 10
+WINDOWS_SHELL_PATTERNS = ("MINGW*", "MSYS*", "CYGWIN*", "*_NT-*")
+STANDALONE_INSTALL = f"""\
+case "$(uname -s)" in
+  {"|".join(WINDOWS_SHELL_PATTERNS)})
+    echo "Use the Codex plugin on Windows." >&2
+    false
+    ;;
+  *) true ;;
+esac &&
+case "${{HOME-}}" in
+  /*)
+    skill="$PWD/{SKILL.relative_to(ROOT).as_posix()}"
+    test -f "$skill/SKILL.md" &&
+      test -f "$skill/agents/openai.yaml" &&
+      mkdir -p "$HOME/.agents/skills" &&
+      ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+  *)
+    echo "HOME must be an absolute path." >&2
+    false
+    ;;
+esac"""
 PLUGIN = PLUGIN_ROOT / ".codex-plugin/plugin.json"
 MARKETPLACE = ROOT / ".agents/plugins/marketplace.json"
 READMES = (ROOT / "README.md", ROOT / "README.ja.md")
@@ -314,7 +343,9 @@ class PluginTests(unittest.TestCase):
         fields = yaml.safe_load(header)
         self.assertEqual(fields["name"], SKILL.name)
         description = fields["description"]
-        self.assertIn(f"${NAME}", description)
+        for invocation in (f"`${NAME}`", f"`${NAME}:{NAME}`"):
+            self.assertIn(invocation, description)
+            self.assertIn(invocation, body)
         self.assertLessEqual(len(description), 1024)
         self.assertRegex(fields["metadata"]["version"], r"^\d+\.\d+\.\d+$")
         self.assertTrue(body.strip())
@@ -336,6 +367,485 @@ class PluginTests(unittest.TestCase):
         )
 
 
+def is_windows_shell(system: str) -> bool:
+    return any(fnmatchcase(system, pattern) for pattern in WINDOWS_SHELL_PATTERNS)
+
+
+def git_bash_path(git: Path) -> Path | None:
+    directory = git.resolve().parent
+    root = directory.parent
+    # Prefer a local installation even if its root is named "usr" or "clang64".
+    roots = [root]
+    if directory.name.lower() == "bin" and root.name.lower() in {
+        "mingw32",
+        "mingw64",
+        "ucrt64",
+        "clangarm64",
+        "clang64",
+        "clang32",
+        "usr",
+    }:
+        roots.append(root.parent)
+    for candidate in roots:
+        bash = candidate / "usr/bin/bash.exe"
+        if bash.is_file():
+            return bash
+    return None
+
+
+def posix_installation_path() -> str:
+    # Keep interpreters and helpers used by wrappers. Anchor relative entries
+    # before running the installer from the temporary checkout.
+    directories = []
+    for entry in os.get_exec_path():
+        directory = Path(entry).absolute()
+        # A symlink or ".." can lead out of a directory containing a colon.
+        # Preserve the original spelling whenever PATH can represent it.
+        if os.pathsep in str(directory):
+            # Even strict resolution can collapse "locked/.." without checking
+            # whether the caller has search permission on "locked".
+            if not os.access(directory, os.X_OK):
+                continue
+            try:
+                directory = directory.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+        if os.pathsep not in str(directory):
+            directories.append(str(directory))
+
+    # Fill gaps in a restricted PATH without taking precedence over caller tools.
+    path = os.pathsep.join(directories)
+    if all(shutil.which(name, path=path) for name in ("uname", "mkdir", "ln")):
+        return path
+    for entry in os.defpath.split(os.pathsep):
+        if entry not in directories:
+            directories.append(entry)
+    return os.pathsep.join(directories)
+
+
+def posix_installation_env(home: str) -> dict[str, str]:
+    return {"HOME": home, "PATH": posix_installation_path()}
+
+
+def supports_standalone_installation() -> bool:
+    if os.name != "posix":
+        return False
+    # Cygwin and MSYS report POSIX. Use the installer shell for command lookup
+    # and exec so the timeout stops uname even when the shell would fork.
+    with TemporaryDirectory() as home:
+        env = posix_installation_env(home)
+        try:
+            result = subprocess.run(
+                [POSIX_INSTALL_SHELL, "-c", "exec uname -s"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=INSTALLATION_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise unittest.SkipTest(
+                f"Cannot probe the installer shell: {error}"
+            ) from error
+    # The installer's case matches command substitution output regardless of status.
+    system = result.stdout.decode(errors="replace").rstrip("\n")
+    return not is_windows_shell(system)
+
+
+@contextmanager
+def installation_output() -> Iterator[tuple[IO[bytes], Callable[[], bytes]]]:
+    """Capture bounded snapshots without moving the offset inherited by writers."""
+    with TemporaryFile() as stream:
+        fd = stream.fileno()
+        if sys.platform != "win32":
+            yield stream, lambda: os.pread(fd, os.fstat(fd).st_size, 0)
+            return
+
+        # O_TEMPORARY shares delete access but also requests deletion on close.
+        # Keep this independent reader open until all snapshots are complete.
+        flags = os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY
+        with os.fdopen(os.open(stream.name, flags), "rb") as reader:
+
+            def snapshot() -> bytes:
+                size = os.fstat(fd).st_size
+                reader.seek(0)
+                return reader.read(size)
+
+            yield stream, snapshot
+
+
+class InstallationOutputTests(unittest.TestCase):
+    def test_snapshot_preserves_the_offset_of_a_concurrent_writer(self) -> None:
+        with (
+            installation_output() as (stream, snapshot),
+            os.fdopen(os.dup(stream.fileno()), "wb", buffering=0) as writer,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            self.assertEqual(snapshot(), b"")
+            writer.write(b"prefix")
+            fstat = os.fstat
+
+            # Schedule a write between the size check and the read, without sleeps.
+            def append_after_stat(fd: int) -> os.stat_result:
+                stat = fstat(fd)
+                if fd == stream.fileno():
+                    pool.submit(writer.write, b"suffix").result()
+                return stat
+
+            with patch.object(os, "fstat", append_after_stat):
+                self.assertEqual(snapshot(), b"prefix")
+            self.assertEqual(writer.tell(), len(b"prefixsuffix"))
+            self.assertEqual(snapshot(), b"prefixsuffix")
+
+
+class StandaloneInstallationCase(unittest.TestCase):
+    def setUp(self) -> None:
+        base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.home = base / "test home"
+        self.home.mkdir()
+        self.checkout = base / "test checkout"
+        self.source = self.checkout / SKILL.relative_to(ROOT)
+        (self.source / "agents").mkdir(parents=True)
+        (self.source / "SKILL.md").write_bytes(b"original skill")
+        (self.source / "agents/openai.yaml").write_bytes(b"original policy")
+        self.destination = self.home / ".agents/skills" / NAME
+
+    def install(
+        self, shell: str = POSIX_INSTALL_SHELL, setup: str = ""
+    ) -> subprocess.CompletedProcess[bytes]:
+        # Only run the fixed commands checked against both READMEs.
+        if os.name == "nt":
+            env = {
+                "HOME": str(self.home),
+                "SystemRoot": os.environ["SystemRoot"],
+                "PATH": str(Path(shell).parent),
+            }
+        else:
+            env = posix_installation_env(str(self.home))
+        # A wrapper's background children can keep pipes open after the shell exits.
+        with (
+            installation_output() as (stdout, read_stdout),
+            installation_output() as (stderr, read_stderr),
+        ):
+            result = subprocess.run(
+                [shell],
+                input=(setup + STANDALONE_INSTALL + "\n").encode(),
+                cwd=self.checkout,
+                check=False,
+                env=env,
+                stdout=stdout,
+                stderr=stderr,
+                timeout=INSTALLATION_TIMEOUT,
+            )
+            result.stdout = read_stdout()
+            result.stderr = read_stderr()
+            return result
+
+
+class GitBashInstallationTests(StandaloneInstallationCase):
+    def test_git_bash_location_for_git_for_windows_and_msys2_layouts(self) -> None:
+        root = self.checkout / "Git"
+        bash = root / "usr/bin/bash.exe"
+        bash.parent.mkdir(parents=True)
+        bash.touch()
+        for directory in (
+            "cmd",
+            "bin",
+            "mingw64/bin",
+            "mingw32/bin",
+            "ucrt64/bin",
+            "clangarm64/bin",
+            "clang64/bin",
+            "clang32/bin",
+            "usr/bin",
+        ):
+            with self.subTest(directory=directory):
+                git = root / directory / "git.exe"
+                git.parent.mkdir(parents=True, exist_ok=True)
+                git.touch()
+                self.assertEqual(git_bash_path(git), bash)
+
+    def test_git_installation_root_can_be_named_usr(self) -> None:
+        root = self.checkout / "usr"
+        git = root / "bin/git.exe"
+        git.parent.mkdir(parents=True)
+        git.touch()
+        self.assertIsNone(git_bash_path(git))
+
+        bash = root / "usr/bin/bash.exe"
+        bash.parent.mkdir(parents=True)
+        bash.touch()
+        self.assertEqual(git_bash_path(git), bash)
+
+    def assert_plugin_recommended(
+        self, result: subprocess.CompletedProcess[bytes]
+    ) -> None:
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"plugin", result.stderr)
+        self.assertFalse(self.destination.parent.exists())
+
+    def test_git_bash_recommends_the_plugin_before_creating_files(self) -> None:
+        if os.name == "nt":
+            git = shutil.which("git")
+            if not git:
+                self.fail("Git is required to run the repository tests")
+            bash = git_bash_path(Path(git))
+            if bash is None:
+                self.skipTest("Git Bash is not installed alongside Git")
+            self.assert_plugin_recommended(self.install(shell=str(bash)))
+        elif not supports_standalone_installation():
+            self.assert_plugin_recommended(self.install())
+        else:
+            for system in (
+                "MINGW64_NT-10.0",
+                "MSYS_NT-10.0",
+                "CYGWIN_NT-10.0",
+                "UCRT64_NT-10.0",
+                "CLANGARM64_NT-10.0",
+            ):
+                with self.subTest(system=system):
+                    self.assertTrue(is_windows_shell(system))
+                    result = self.install(setup=f"uname() {{ echo {system}; }}\n")
+                    self.assert_plugin_recommended(result)
+
+
+class StandaloneInstallationTests(StandaloneInstallationCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not supports_standalone_installation():
+            raise unittest.SkipTest(
+                "The standalone installer requires a non-Windows POSIX shell"
+            )
+
+    def test_platform_check_uses_the_installer_shell_and_a_temporary_home(self) -> None:
+        def check_probe(command, *, env, stdin, timeout, check, **kwargs):
+            self.assertEqual(command, [POSIX_INSTALL_SHELL, "-c", "exec uname -s"])
+            self.assertEqual(stdin, subprocess.DEVNULL)
+            self.assertEqual(timeout, 10)
+            self.assertFalse(check)
+            self.assertIn("HOME", env)
+            home = Path(env["HOME"])
+            self.assertTrue(home.is_absolute())
+            self.assertTrue(home.is_dir())
+            self.assertNotEqual(home, self.home)
+            return subprocess.CompletedProcess(command, 0, stdout=b"Linux\n")
+
+        with (
+            patch.dict(os.environ, HOME=str(self.home)),
+            patch.object(subprocess, "run", side_effect=check_probe),
+        ):
+            self.assertTrue(supports_standalone_installation())
+
+    def test_platform_check_uses_uname_output_even_on_failure(self) -> None:
+        for status, output, supported in (
+            (1, b"Linux\n", True),
+            (1, b"MSYS_NT-10.0\n", False),
+            (127, b"", True),
+        ):
+            result = subprocess.CompletedProcess([], status, stdout=output)
+            with (
+                self.subTest(status=status, output=output),
+                patch.object(subprocess, "run", return_value=result),
+            ):
+                self.assertEqual(supports_standalone_installation(), supported)
+
+    def test_unavailable_platform_check_skips_installation(self) -> None:
+        for error in (
+            FileNotFoundError(POSIX_INSTALL_SHELL),
+            PermissionError(POSIX_INSTALL_SHELL),
+            subprocess.TimeoutExpired("uname -s", 10),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(subprocess, "run", side_effect=error),
+                self.assertRaises(unittest.SkipTest),
+            ):
+                supports_standalone_installation()
+
+    def test_both_checks_preserve_path_for_wrapper_dependencies(self) -> None:
+        # Anchor relative entries outside TMPDIR, which may contain a colon.
+        # Keep the caller's tools first when running the actual commands.
+        original = posix_installation_path()
+        search_path = os.pathsep.join((original, "opt/helpers", "opt/tools"))
+        expected = os.pathsep.join((original, "/opt/helpers", "/opt/tools"))
+        with (
+            chdir("/"),
+            patch.dict(os.environ, PATH=search_path),
+            patch.object(subprocess, "run", wraps=subprocess.run) as probe,
+        ):
+            self.assertTrue(supports_standalone_installation())
+            self.assertEqual(probe.call_args.kwargs["env"]["PATH"], expected)
+            result = self.install(setup='printf "%s\\n" "$PATH"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith(os.fsencode(expected) + b"\n"))
+        self.assertTrue(self.destination.is_symlink())
+        self.assertTrue(self.destination.samefile(self.source))
+
+    def test_default_path_is_appended_only_for_missing_utilities(self) -> None:
+        # Simulate command lookup without embedding temporary paths in PATH.
+        def find_utility(name: str, *, path: str) -> str | None:
+            self.assertEqual(path, "/tools")
+            return None if name == missing else f"/tools/{name}"
+
+        for missing in (None, "uname", "mkdir", "ln"):
+            with (
+                self.subTest(missing=missing),
+                patch.dict(os.environ, PATH="/tools"),
+                patch.object(os, "defpath", "/defaults"),
+                patch.object(shutil, "which", find_utility),
+            ):
+                expected = "/tools" if missing is None else "/tools:/defaults"
+                self.assertEqual(posix_installation_path(), expected)
+
+    def test_colon_in_working_directory_does_not_split_path_entries(self) -> None:
+        original = posix_installation_path()
+        caller = self.home / "review:cwd"
+        caller.mkdir()
+        # These tools are visible via "." but cannot be put on the anchored PATH.
+        for name in ("uname", "mkdir", "ln"):
+            (caller / name).symlink_to(POSIX_INSTALL_SHELL)
+        with chdir(caller):
+            for path, expected in (
+                (f".:{original}", original),
+                ("bin:.:", os.defpath),
+                ("", os.defpath),
+            ):
+                with self.subTest(path=path), patch.dict(os.environ, PATH=path):
+                    self.assertEqual(posix_installation_path(), expected)
+
+    def test_relative_path_can_leave_a_directory_containing_a_colon(self) -> None:
+        caller = self.home / "review:cwd/checkout"
+        caller.mkdir(parents=True)
+        # Resolve outside TMPDIR even if TMPDIR itself contains a colon.
+        tools = Path(POSIX_INSTALL_SHELL).parent.resolve(strict=True)
+        (self.home / "tools").symlink_to(tools, target_is_directory=True)
+        (caller / "jump").symlink_to(tools, target_is_directory=True)
+        (caller / "loop").symlink_to("loop")
+        original = posix_installation_path()
+        path = os.pathsep.join(
+            ("../../tools", "jump/..", "../../missing/../tools", "loop", original)
+        )
+        with chdir(caller), patch.dict(os.environ, PATH=path):
+            self.assertEqual(
+                posix_installation_path(),
+                os.pathsep.join((str(tools), str(tools.parent), original)),
+            )
+
+    def test_path_resolution_respects_intermediate_search_permissions(self) -> None:
+        caller = self.home / "review:cwd"
+        locked = caller / "locked"
+        locked.mkdir(parents=True)
+        self.addCleanup(locked.chmod, 0o700)
+        tools = Path(POSIX_INSTALL_SHELL).parent.resolve(strict=True)
+        (self.home / "tools").symlink_to(tools, target_is_directory=True)
+        original = posix_installation_path()
+        with (
+            chdir(caller),
+            patch.dict(os.environ, PATH=f"locked/../../tools:{original}"),
+        ):
+            locked.chmod(0o100)
+            self.assertEqual(posix_installation_path(), f"{tools}:{original}")
+            locked.chmod(0)
+            if os.access(locked, os.X_OK):
+                self.skipTest("The current user can search a mode-000 directory")
+            self.assertEqual(posix_installation_path(), original)
+
+    def test_install_captures_output_without_waiting_for_pipe_eof(self) -> None:
+        # Check the output descriptors without starting a long-lived background job.
+        run = subprocess.run
+
+        def check_output(command, **kwargs):
+            for stream in ("stdout", "stderr"):
+                self.assertIn(stream, kwargs)
+                self.assertTrue(S_ISREG(os.fstat(kwargs[stream].fileno()).st_mode))
+            return run(command, **kwargs)
+
+        with patch.object(subprocess, "run", check_output):
+            result = self.install(setup="echo out\necho err >&2\nexit 7\n")
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, b"out\n")
+        self.assertEqual(result.stderr, b"err\n")
+
+    def test_standalone_link_tracks_the_skill_and_policy(self) -> None:
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.destination.is_symlink())
+        self.assertTrue(self.destination.samefile(self.source))
+        for name in ("SKILL.md", "agents/openai.yaml"):
+            (self.source / name).write_bytes(b"updated")
+            self.assertEqual((self.destination / name).read_bytes(), b"updated")
+
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertTrue(self.destination.samefile(self.source))
+        self.assertEqual(
+            set(self.source.iterdir()),
+            {self.source / "SKILL.md", self.source / "agents"},
+        )
+
+    def assert_installation_refused(self) -> None:
+        self.assertNotEqual(self.install().returncode, 0)
+        # A dangling symlink would also fail a normal exists() check.
+        self.assertFalse(self.destination.exists(follow_symlinks=False))
+
+    def test_invalid_home_stops_before_creating_directories_or_links(self) -> None:
+        # Keep invalid HOME values away from external wrappers and prevent writes
+        # to /.agents even when running as root.
+        probes = "uname() { echo Linux; }\nmkdir() { echo mkdir; }\nln() { echo ln; }\n"
+        for setup in ("unset HOME", "HOME=''", "HOME=relative-home"):
+            with self.subTest(setup=setup):
+                result = self.install(setup=f"{probes}{setup}\n")
+                self.assertEqual(result.stdout, b"")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"HOME must be an absolute path", result.stderr)
+
+    def test_skill_outside_the_plugin_directory_is_not_linked(self) -> None:
+        self.source.parent.rename(self.checkout / "skills")
+        self.assert_installation_refused()
+
+    def test_missing_skill_definition_prevents_link_creation(self) -> None:
+        (self.source / "SKILL.md").unlink()
+        self.assert_installation_refused()
+
+    def test_missing_invocation_policy_prevents_link_creation(self) -> None:
+        (self.source / "agents/openai.yaml").unlink()
+        self.assert_installation_refused()
+
+    def test_existing_copy_survives_migration(self) -> None:
+        (self.destination / ".git").mkdir(parents=True)
+        (self.destination / ".git/HEAD").write_bytes(b"history")
+        (self.destination / "SKILL.md").write_bytes(b"local edits")
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse(self.destination.is_symlink())
+
+        backup = self.home / "saved copy"
+        self.destination.rename(backup)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.destination.samefile(self.source))
+        self.assertEqual(set(backup.iterdir()), {backup / ".git", backup / "SKILL.md"})
+        self.assertEqual((backup / ".git/HEAD").read_bytes(), b"history")
+        self.assertEqual((backup / "SKILL.md").read_bytes(), b"local edits")
+
+    def test_existing_file_is_not_overwritten(self) -> None:
+        self.destination.parent.mkdir(parents=True)
+        self.destination.write_bytes(b"local file")
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.destination.read_bytes(), b"local file")
+
+    def test_existing_symlink_is_not_replaced(self) -> None:
+        self.destination.parent.mkdir(parents=True)
+        target = self.home / "other skill"
+        self.destination.symlink_to(target, target_is_directory=True)
+        # Check both a dangling link and one pointing at a directory.
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.destination.readlink(), target)
+        target.mkdir()
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.destination.readlink(), target)
+        self.assertEqual(list(target.iterdir()), [])
+
+
 class DocumentationTests(unittest.TestCase):
     paths: ClassVar[set[Path]]
 
@@ -347,26 +857,29 @@ class DocumentationTests(unittest.TestCase):
         for readme in READMES:
             with self.subTest(readme=readme.name):
                 tokens = parse_markdown(readme, self.paths)
-                commands = {
-                    line
+                blocks = {
+                    token.content.strip()
                     for token in tokens
                     if token.type == "fence" and token.info == "console"
-                    for line in token.content.splitlines()
                 }
                 prompts = {
-                    token.content.splitlines()[0]
+                    token.content.partition("\n")[0]
                     for token in tokens
-                    if token.type == "fence" and token.info == "text"
+                    if token.type == "fence" and token.info == "text" and token.content
                 }
-                self.assertIn(f"codex plugin add {NAME}@{NAME}", commands)
                 self.assertIn(
-                    f"rsync -a --checksum --delete {SKILL.relative_to(ROOT).as_posix()}/ "
-                    f'"$HOME/.agents/skills/{NAME}/"',
-                    commands,
+                    'codex plugin marketplace add "$PWD"\n'
+                    f"codex plugin add {NAME}@{NAME}",
+                    blocks,
+                )
+                self.assertIn(STANDALONE_INSTALL, blocks)
+                self.assertFalse(
+                    any("rsync" in block and "--delete" in block for block in blocks)
                 )
                 self.assertIn(f"${NAME}:{NAME}", prompts)
                 self.assertIn(f"${NAME}", prompts)
-                self.assertIn(f"$japanese-nominalization-audit ${NAME}", prompts)
+                other = "japanese-nominalization-audit"
+                self.assertIn(f"${other}:{other} ${NAME}:{NAME}", prompts)
 
     def test_readmes_link_to_each_other_and_skill(self) -> None:
         for readme, other in (READMES, READMES[::-1]):

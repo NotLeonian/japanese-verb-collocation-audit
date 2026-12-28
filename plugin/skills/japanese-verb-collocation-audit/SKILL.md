@@ -1,8 +1,8 @@
 ---
 name: japanese-verb-collocation-audit
-description: Audit how verbs combine with subjects, objects, particles, and other complements in Japanese technical documentation. Identify unnatural combinations and wording that describes the wrong operation. Preserve established usage. Use only when the user explicitly selects this skill through the host, e.g. `$japanese-verb-collocation-audit` in Codex. Follow the user's instructions on timing, scope, and whether to edit. Drafting Japanese, mentioning the skill, or selecting a nominalization audit alone does not invoke it.
+description: Audit how verbs combine with subjects, objects, particles, and other complements in Japanese technical documentation. Identify unnatural combinations and wording that describes the wrong operation. Preserve established usage. Use only when the user explicitly selects this skill through the host. In Codex, use the name shown by the skill picker (`$japanese-verb-collocation-audit` or `$japanese-verb-collocation-audit:japanese-verb-collocation-audit`). Follow the user's instructions on timing, scope, and whether to edit. Drafting Japanese, mentioning the skill, or selecting a nominalization audit alone does not invoke it.
 metadata:
-  version: "1.0.0"
+  version: "1.0.1"
 ---
 
 # Japanese Verb Collocation Audit
@@ -11,9 +11,9 @@ metadata:
 
 Apply this skill only when explicitly selected. A plain-language request,
 discussion of a skill, or work on its installation or definition does not
-select it. In Codex, use the name shown by the skill picker. This can be
-`$japanese-verb-collocation-audit` for the standalone skill or
-`$japanese-verb-collocation-audit:japanese-verb-collocation-audit` for the plugin.
+select it. In Codex, use the name shown by the skill picker
+(`$japanese-verb-collocation-audit` or
+`$japanese-verb-collocation-audit:japanese-verb-collocation-audit`).
 
 Determine when to review, which text to examine, and whether to edit from
 the user's instructions. Ask before auditing if the target or timing is

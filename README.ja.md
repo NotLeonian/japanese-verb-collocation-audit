@@ -31,12 +31,21 @@
 
 ## インストール
 
-リポジトリを取得し、ローカルのマーケットプレイスとして登録してから、プラグインをインストールします。
+リポジトリは `~/.agents/skills/` の外にクローンしてください。
+Windows で Codex を実行する場合は、PowerShell で[プラグイン](#プラグインをインストールする)をインストールしてください。
+macOS や Linux では、プラグインをインストールするか、スキルだけをインストールするかを選べます。
 以下は Bash や Zsh で実行する例です。
 
 ```console
 git clone https://github.com/NotLeonian/japanese-verb-collocation-audit.git
 cd japanese-verb-collocation-audit
+```
+
+### プラグインをインストールする
+
+リポジトリのルートをローカルのマーケットプレイスとして登録し、プラグインをインストールします。
+
+```console
 codex plugin marketplace add "$PWD"
 codex plugin add japanese-verb-collocation-audit@japanese-verb-collocation-audit
 ```
@@ -45,25 +54,66 @@ codex plugin add japanese-verb-collocation-audit@japanese-verb-collocation-audit
 Codex は、Git が無視しているファイルも含め、このディレクトリの中身をすべてキャッシュにコピーします。
 `.env` や `.venv/` はリポジトリのルートに置いてください。
 
-スキルだけをインストールする場合も、インストール済みのスキルを更新する場合も、リポジトリのルートで次のコマンドを実行します。
-`rsync` を使って、`agents/openai.yaml` を含むディレクトリ全体を同期します。
-このファイルには、スキルが自動で選択されないようにする設定があります。
+### スキルだけをインストールする
 
-このコマンドは、インストール先で編集したファイルを上書きし、コピー元にないファイルを削除します。
-残したい変更がある場合は、あらかじめバックアップを取ってください。
-インストール先がシンボリックリンクの場合は、このコマンドを実行せずにリンク先を直接更新してください。
+この手順は、シェルと Codex が同じホームディレクトリを使う POSIX 環境向けです。
+WSL を使う場合は、シェルと Codex を同じディストリビューションで実行してください。
+
+`HOME` にホームディレクトリの絶対パスが設定されていることを確認してください。
+`HOME` を設定していない場合や、値が空または相対パスの場合は、エラーを表示して終了します。
+その場合、ディレクトリやリンクは作成しません。
+
+Windows で Codex を実行する場合や、シンボリックリンクを作成できない場合は、[プラグイン](#プラグインをインストールする)を使ってください。
+Git Bash では、既定の設定で `ln -s` を実行すると[ディレクトリがコピーされます](https://gitforwindows.org/symbolic-links.html#creating-symbolic-links)。
+そのため、リポジトリを更新しても、コピーしたスキルには変更が反映されません。
+
+スキルのディレクトリを指すシンボリックリンクを作成すると、Codex はリポジトリ内の `SKILL.md` と `agents/openai.yaml` を直接読み込みます。
+`agents/openai.yaml` には、スキルが自動で選択されないようにする設定があります。
+
+`~/.agents/skills/japanese-verb-collocation-audit/` にスキルをコピーしたり、リポジトリをクローンしたりしている場合は、先にそのディレクトリを `~/.agents/skills/` の外に移してください。
+手元で編集したファイルや `.git/` も残せるように、まだ使っていないパスを指定してディレクトリごと移します。
+リポジトリを移した場合は、移動先で最新版に更新してからリンクを作成してください。
+
+リポジトリのルートで次のコマンドを一度だけ実行します。
+`SKILL.md` と `agents/openai.yaml` のどちらかが欠けている場合は、リンクを作成せずに終了します。
+同じ名前のファイルやディレクトリ、リンクがすでにある場合、`ln` は上書きせずに終了します。
+すでに目的のスキルにリンクしている場合は、この手順を省略してください。
 
 ```console
-mkdir -p "$HOME/.agents/skills"
-rsync -a --checksum --delete plugin/skills/japanese-verb-collocation-audit/ "$HOME/.agents/skills/japanese-verb-collocation-audit/"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*|*_NT-*)
+    echo "Use the Codex plugin on Windows." >&2
+    false
+    ;;
+  *) true ;;
+esac &&
+case "${HOME-}" in
+  /*)
+    skill="$PWD/plugin/skills/japanese-verb-collocation-audit"
+    test -f "$skill/SKILL.md" &&
+      test -f "$skill/agents/openai.yaml" &&
+      mkdir -p "$HOME/.agents/skills" &&
+      ln -s "$skill" "$HOME/.agents/skills/"
+    ;;
+  *)
+    echo "HOME must be an absolute path." >&2
+    false
+    ;;
+esac
 ```
 
-インストールした後は、新しい Codex スレッドを開始してください。
+リポジトリを同じ場所で更新すると、新しい Codex スレッドで更新後のスキルを使えます。
+コミットしていない変更もスキルに反映されます。
+リポジトリを移動または削除すると、リンクが切れます。
 
 ## 使い方
 
-Codex で `$` を入力してスキルを選択し、いつ、どの文章を確認するか、修正も行うかを指定します。
-プラグインとしてインストールした場合の例を示します。
+インストールした後は、新しい Codex スレッドで `$` を入力し、一覧からスキルを選んでください。
+いつ、どの文章を確認するか、修正も行うかを伝えます。
+
+プラグインをインストールすると、スキル名の前にプラグイン名が表示されます。
+スキルへのリンクを作成した場合も、同じ形式で表示されることがあります。
+その場合は、次のように呼び出します。
 
 ```text
 $japanese-verb-collocation-audit:japanese-verb-collocation-audit
@@ -72,7 +122,7 @@ $japanese-verb-collocation-audit:japanese-verb-collocation-audit
 ファイルは変更しないでください。
 ```
 
-スキルだけをインストールした場合は、次のように呼び出します。
+一覧に短い名前が表示される場合は、その名前で呼び出します。
 
 ```text
 $japanese-verb-collocation-audit
@@ -94,10 +144,11 @@ $japanese-verb-collocation-audit
 どちらのスキルも単独で使用できます。
 片方を呼び出しても、もう片方は自動で呼び出されません。
 
-両方のスキルを単体でインストールした場合は、次のように指定します。
+併用する場合は、一覧から両方のスキルを選んでください。
+次の例では、どちらのスキルにもプラグイン名が付いています。
 
 ```text
-$japanese-nominalization-audit $japanese-verb-collocation-audit
+$japanese-nominalization-audit:japanese-nominalization-audit $japanese-verb-collocation-audit:japanese-verb-collocation-audit
 
 今、次の文を確認して修正してください。
 この関数は、設定ファイルを読み込めなかった場合に例外を送出する仕様です。
@@ -145,7 +196,10 @@ python -B -m unittest discover -s tests -p 'test_*.py' -v
 
 テストでは、マーケットプレイスが `plugin/` を参照していることと、そこにプラグインのマニフェスト、スキルの定義、呼び出し方を指定する設定ファイルだけが含まれていることを確認します。
 スキルが自動で選択されないように設定されていることも確認します。
-リンクの検査では、Git が追跡しているファイルと、未追跡でも Git が無視していないファイルを対象とします。
+スキルだけをインストールするテストでは、一時ディレクトリをホームディレクトリとして使います。
+リンク先の変更が反映されることと、既存のファイルやディレクトリ、リンクを上書きしないことを確認します。
+
+Markdown 文書のリンクを検査するときは、Git が追跡しているファイルと、未追跡でも Git が無視していないファイルを対象とします。
 Markdown 文書内の相対リンクが、これらのファイルのいずれかを指していることを確認します。
 ディレクトリへのリンクは、その配下に該当するファイルが一つでもあれば有効とします。
 

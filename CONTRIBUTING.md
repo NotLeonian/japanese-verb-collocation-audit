@@ -79,9 +79,15 @@ or remote URLs.
 
 ## Behavioral checks
 
-Try the applicable cases in a fresh thread with the skill installed. For
-each audit, select the skill and specify the passage, timing, and whether
-edits are allowed. Compare the resulting claims with the supplied facts.
+Test the [plugin](README.md#plugin) and [standalone skill](README.md#standalone-skill)
+in separate environments. For the standalone skill, check that the link
+points to the skill directory in the checkout and that Codex can read both
+`SKILL.md` and `agents/openai.yaml` through it.
+
+Start a fresh Codex thread for each installation. Select the name shown in
+the skill picker, including the plugin prefix if present. For each audit,
+specify the passage, timing, and whether edits are allowed. Compare the
+resulting claims with the supplied facts.
 
 - **Direction.** Given that a sensor sends a reading to a recorder, review
   `記録装置はセンサーに測定値を受け取ります。` The recorder receives the value
